@@ -1,12 +1,16 @@
 // Package config 负责从环境变量读取 atlas 的运行时配置。
-// 对标 Python 版 config/settings.py —— .env 文件加载（cwd → exe 同目录两段式）
-// 待引入 godotenv 后在 §4.1 补全；当前先覆盖全部标量配置项。
+// 对标 Python 版 config/settings.py —— 含 .env 文件加载（cwd → exe 同目录两段式）
+// 与基于 WORKDIR 的运行时目录常量。
 package config
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+
+	"github.com/joho/godotenv"
 )
 
 // Config 汇总所有运行时配置项（对标 Python config/settings.py 的全部标量参数）。
@@ -42,12 +46,18 @@ type Config struct {
 	PollInterval int // POLL_INTERVAL —— 空闲轮询间隔（秒）
 	IdleTimeout  int // IDLE_TIMEOUT —— 空闲超时（秒）
 
-	// ---- 运行时工作目录（对标 Python 的 WORKDIR = Path.cwd()）----
-	WorkDir string
+	// ---- 运行时工作目录与派生路径（对标 Python settings.py 的 WORKDIR 及目录常量）----
+	WorkDir       string // WORKDIR = cwd（运行时决定，故必须在仓库根执行）
+	DBPath        string // WORKDIR/.gena.db —— TaskManager + MessageBus 共用的 SQLite 单库
+	TeamDir       string // WORKDIR/.team —— 队友配置目录
+	SkillsDir     string // WORKDIR/skills —— 技能文档目录
+	TranscriptDir string // WORKDIR/.transcripts —— auto_compact 历史快照
 }
 
 // Load 从环境变量构造 Config，缺省值与 Python 版保持一致。
+// 首次调用会先加载 .env（envOnce 保证全程仅一次，对标 Python import 期的副作用）。
 func Load() *Config {
+	envOnce.Do(loadEnvFiles)
 	wd, _ := os.Getwd()
 	return &Config{
 		AuthToken:      getEnvStr("ANTHROPIC_AUTH_TOKEN", ""),
@@ -75,7 +85,32 @@ func Load() *Config {
 		PollInterval: getEnvInt("POLL_INTERVAL", 5),
 		IdleTimeout:  getEnvInt("IDLE_TIMEOUT", 60),
 
-		WorkDir: wd,
+		WorkDir:       wd,
+		DBPath:        filepath.Join(wd, ".gena.db"),
+		TeamDir:       filepath.Join(wd, ".team"),
+		SkillsDir:     filepath.Join(wd, "skills"),
+		TranscriptDir: filepath.Join(wd, ".transcripts"),
+	}
+}
+
+// envOnce 保证 .env 只加载一次（对标 Python import 期 _load_env_files() 仅执行一次）。
+var envOnce sync.Once
+
+// loadEnvFiles 复刻 Python config/settings.py::_load_env_files：
+//
+//	① cwd 的 .env 优先，覆盖已有环境变量（override=True → godotenv.Overload）；
+//	② exe 同目录的 .env 兜底，不覆盖已存在的（override=False → godotenv.Load）。
+//
+// Go 单二进制没有 sys.frozen 概念，exe 同目录始终尝试一次（方案 §4.1：统一用
+// os.Executable() 求 exe 目录，frozen 的整套 _MEIPASS/兜底随之消失）。
+// 文件不存在时 godotenv 返回 error，直接忽略——.env 是可选的。
+func loadEnvFiles() {
+	_ = godotenv.Overload(".env")
+	if exe, err := os.Executable(); err == nil {
+		envPath := filepath.Join(filepath.Dir(exe), ".env")
+		if _, statErr := os.Stat(envPath); statErr == nil {
+			_ = godotenv.Load(envPath)
+		}
 	}
 }
 
