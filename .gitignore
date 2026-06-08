@@ -1,0 +1,35 @@
+# ---- 编译产物 ----
+# Go build 出的二进制（cmd/atlas-repl、cmd/llmsmoke 等），不入库
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# ---- 测试 / 性能剖析产物 ----
+*.test
+*.out
+*.prof
+
+# ---- Go workspace（多模块本地开发用，不入库）----
+go.work
+go.work.sum
+
+# ---- 环境变量（含 ANTHROPIC_AUTH_TOKEN 等敏感凭据，绝不入库）----
+.env
+.env.local
+
+# ---- 运行时持久化（modernc.org/sqlite，P 阶段 store 落地后产生）----
+*.db
+*.db-shm
+*.db-wal
+
+# ---- 运行时状态目录（与 Python 版一致，主循环跑起来后产生）----
+.tasks/
+.team/
+.transcripts/
+.logs/
+
+# ---- IDE ----
+.idea/
+.vscode/
