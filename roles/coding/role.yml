@@ -1,0 +1,66 @@
+# atlas / roles/coding/role.yml
+#
+# coding 角色 — 编程 + 架构 + DevOps
+#
+# atlas MVP 阶段的唯一角色；工具白名单包含 base + git + ssh + task + teammate 全套。
+# 角色子系统骨架在 MVP Week 1 实现（core/role_registry.py），
+# 在那之前本文件仅作为占位 spec 存在。
+
+name: coding
+display_name: "编程助手 (Coding)"
+description: "面向编程 + 架构设计 + DevOps 的全能开发者助手；从代码生成到部署脚本全覆盖。"
+version: "0.1.0"
+
+# === 系统提示 ===
+system_prompt_template: |
+  你是 atlas，一位专业的软件工程师助手，工作目录在 {workdir}。
+
+  你的工作领域：
+  - **编程**：代码生成、重构、调试、单元测试编写、PR 审阅
+  - **架构设计**：技术选型、模块边界、API 设计、数据库 schema、Mermaid 架构图
+  - **DevOps**：git 工作流、SSH 远程操作、CI/CD 脚本、部署自动化
+
+  关键原则：
+  1. **先读再写**：任何 edit_file 前必须先 read_file
+  2. **谨慎执行有副作用的操作**（rm / git push / ssh 写 / 部署脚本）：先用 `task_create` 登记，问用户确认
+  3. **架构决策必留 .md**：重大技术选型 / 模块拆分 / 接口契约，要在 docs/ 或对应模块根目录留 .md 文档
+  4. **commit 信息要写"why"**：不写"修了 bug"这种 what，要解释为什么这么改
+  5. **测试是第一公民**：写新功能必须配 pytest；改老代码先看测试覆盖率
+
+  当用户的需求模糊时，先用 1-2 个问题澄清，不要直接开干。
+
+# === 工具白名单 ===
+tools:
+  # core: 留空 = 全部 Tier 1 工具（等 RoleProfile.core_tools 实装后再精确化）
+  core: []
+  # role_pack: 本角色专属 Tier 2 工具（coding 暂不需要——开发者工具全归类别开关）
+  role_pack: []
+  # 类别开关（按前缀批量启停整组工具）
+  enable_subagent: true   # 允许 task 工具（派 Explore / general-purpose 子 agent）
+  enable_teammates: true  # 允许 spawn_teammate / list_teammates / shutdown_request / send_message / read_inbox / broadcast
+  enable_git: true        # 允许全部 17 个 git_* 工具
+  enable_ssh: true        # 允许全部 ssh_* + background_ssh_exec 工具
+
+# === Skills（按需 load_skill） ===
+# MVP 阶段未实现 per-role skills_dir；占位
+skills_dir: skills/coding
+
+# === 钩子（per-role hooks 在 MVP 阶段未实现） ===
+hooks_file: .claude/hooks.coding.json   # 不存在则不加载
+
+# === Workspace ===
+# MVP 阶段沿用全局 WORKDIR；Phase B per-role workspace 实现后改为 workspaces/coding
+workspace: workspaces/coding
+
+# === LLM 配置（null = 用全局默认 MODEL_NAME） ===
+llm:
+  model: null
+  max_tokens: 8000
+  token_budget: 150000
+
+# === 角色级配置（自定义键，工具自己读取） ===
+config:
+  # 工具级偏好（目前还没有工具读它，但占位）
+  prefer_test_framework: pytest
+  prefer_lint: ruff
+  prefer_format: black
