@@ -1,42 +1,163 @@
 // 命令 atlas-repl 是 atlas 的命令行 REPL 入口（对标 Python 版 main.py）。
-//
-// P0 阶段仅作脚手架：打印版本与已加载配置，用于验证
-//   ① 模块 import 链通畅（cmd → internal/config）；
-//   ② CGO_ENABLED=0 能静态编译出无外部 DLL 依赖的单 exe（方案 §5.4 防闪退硬指标）。
-// REPL 主循环、LLM 客户端、四道闸门等在后续 Phase 接入。
+// P3 阶段接通主循环：装配 store / 角色 / 工具表 / 主 Agent，跑真实多轮对话。
 package main
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
-	"runtime"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"atlas/internal/agent"
+	"atlas/internal/compress"
 	"atlas/internal/config"
+	"atlas/internal/llm"
+	"atlas/internal/role"
+	"atlas/internal/store"
+	"atlas/internal/tools"
 )
-
-// version 由后续构建经 -ldflags "-X main.version=..." 注入；P0 暂用占位值。
-var version = "0.0.0-dev"
 
 func main() {
 	cfg := config.Load()
-
-	fmt.Println("atlas-go (Go 全量迁移 · P0 脚手架)")
-	fmt.Printf("  版本      : %s\n", version)
-	fmt.Printf("  Go 运行时 : %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
-	fmt.Println("  ---- 配置（来自环境变量 / 默认值）----")
-	fmt.Printf("  BaseURL              : %s\n", cfg.BaseURL)
-	fmt.Printf("  ModelName            : %s\n", cfg.ModelName)
-	fmt.Printf("  LLMStream            : %v\n", cfg.LLMStream)
-	fmt.Printf("  MaxAgentRounds       : %d\n", cfg.MaxAgentRounds)
-	fmt.Printf("  MaxToolCalls         : %d\n", cfg.MaxToolCalls)
-	fmt.Printf("  MaxToolCallsPerRound : %d\n", cfg.MaxToolCallsPerRound)
-	fmt.Printf("  WallClockTimeout     : %ds\n", cfg.WallClockTimeout)
-	fmt.Printf("  TokenBudget          : %d\n", cfg.TokenBudget)
-	fmt.Printf("  TokenThreshold       : %d\n", cfg.TokenThreshold)
-	fmt.Printf("  WorkDir              : %s\n", cfg.WorkDir)
-
 	if cfg.AuthToken == "" {
-		fmt.Println("  ⚠ ANTHROPIC_AUTH_TOKEN 未设置（后续 LLM 调用需要）")
-	} else {
-		fmt.Println("  ANTHROPIC_AUTH_TOKEN : 已设置")
+		fmt.Fprintln(os.Stderr, "[atlas] 错误：ANTHROPIC_AUTH_TOKEN 未设置（请在仓库根 .env 配置）")
+		os.Exit(1)
+	}
+
+	// 初始化运行时目录
+	for _, dir := range []string{cfg.TeamDir, cfg.SkillsDir, cfg.TranscriptDir} {
+		os.MkdirAll(dir, 0o755)
+	}
+
+	// 持久化
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[atlas] 打开数据库失败: %v\n", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	// 组件
+	client := llm.NewClient(cfg)
+	todoMgr := tools.NewTodoManager()
+	skillLoader := tools.NewSkillLoader(cfg.SkillsDir)
+
+	// 角色（MVP 仅 coding；失败回退 no-role）
+	var roleProfile *tools.RoleProfile
+	var sysPrompt string
+	reg, regErr := role.LoadRegistry(filepath.Join(cfg.WorkDir, "roles"))
+	if regErr == nil {
+		if p, perr := reg.Get("coding"); perr == nil {
+			roleProfile = p.ToolsProfile()
+			sysPrompt = p.RenderSystemPrompt(cfg.WorkDir, skillLoader.Descriptions(), agent.LoopGuardTail(cfg))
+			fmt.Printf("[atlas] 已加载角色: %s (%s) — workspace=%s\n", p.Name, p.DisplayName, cfg.WorkDir)
+		}
+	}
+	if sysPrompt == "" {
+		fmt.Println("[atlas] 警告: 未加载 coding 角色，回退全工具开放模式")
+		sysPrompt = "You are a coding agent at " + cfg.WorkDir + ". Use tools to solve tasks." + agent.LoopGuardTail(cfg)
+	}
+
+	// 工具表
+	d := tools.NewDispatcher(roleProfile)
+	tools.RegisterBaseTools(d, cfg.WorkDir)
+	tools.RegisterGitTools(d, cfg.WorkDir)
+	tools.RegisterSSHTools(d, cfg.WorkDir)
+	tools.RegisterTaskTools(d, st)
+	tools.RegisterTodoTool(d, todoMgr)
+	tools.RegisterSkillTool(d, skillLoader)
+	tools.RegisterCompressTool(d)
+	tools.RegisterTaskSubagentTool(d, func(prompt, at string) string {
+		return agent.RunSubagent(prompt, at, cfg.WorkDir, client, cfg)
+	})
+
+	mainAgent := agent.NewMainAgent(client, d, sysPrompt, st, todoMgr, cfg.TranscriptDir, cfg, nil)
+
+	fmt.Println("atlas-go REPL（Go 全量迁移 · P3）")
+	fmt.Printf("  模型: %s  |  工具: %d 个  |  输入 /help 查看命令\n", cfg.ModelName, len(d.Schemas()))
+
+	var history []map[string]interface{}
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // 支持较长输入行
+
+	for {
+		fmt.Print("\033[36m >> \033[0m")
+		if !scanner.Scan() {
+			break
+		}
+		query := strings.TrimSpace(scanner.Text())
+		switch strings.ToLower(query) {
+		case "q", "exit", "":
+			fmt.Println("再见。")
+			return
+		}
+
+		// 斜杠命令（在 REPL 处理，非 LLM 工具）
+		if handleSlash(query, st, d, client, cfg, &history) {
+			continue
+		}
+
+		history = append(history, map[string]interface{}{"role": "user", "content": query})
+		history = mainAgent.AgentLoop(history)
+
+		if last := history[len(history)-1]; last["role"] == "assistant" {
+			printAssistantText(last["content"])
+		}
+		fmt.Println()
+	}
+}
+
+// handleSlash 处理斜杠命令，返回 true 表示已消费（不进对话）。
+func handleSlash(query string, st *store.Store, d *tools.Dispatcher, client *llm.Client,
+	cfg *config.Config, history *[]map[string]interface{}) bool {
+	switch query {
+	case "/tasks":
+		out, _ := st.ListAll()
+		fmt.Println(out)
+	case "/inbox":
+		inbox, _ := st.ReadInbox("lead")
+		b, _ := json.MarshalIndent(inbox, "", "  ")
+		fmt.Println(string(b))
+	case "/role":
+		fmt.Printf("[role] %d 个工具可用\n", len(d.Schemas()))
+	case "/compact":
+		if len(*history) > 0 {
+			*history = compress.AutoCompact(*history, client, cfg.TranscriptDir)
+			fmt.Println("[已手动压缩]")
+		}
+	case "/help":
+		fmt.Println("命令:")
+		fmt.Println("  /tasks  - 列出所有任务")
+		fmt.Println("  /inbox  - 查看并清空 lead 收件箱")
+		fmt.Println("  /role   - 显示可用工具数")
+		fmt.Println("  /compact- 手动压缩上下文")
+		fmt.Println("  /help   - 显示帮助")
+		fmt.Println("  q/exit  - 退出")
+	default:
+		return false // 非斜杠命令
+	}
+	return true
+}
+
+// printAssistantText 打印 assistant 消息里的所有 text（content 可能是 []llm.ContentBlock
+// 或空响应兜底构造的 []interface{}）。
+func printAssistantText(content interface{}) {
+	switch c := content.(type) {
+	case []llm.ContentBlock:
+		for _, b := range c {
+			if b.Type == "text" {
+				fmt.Println(b.Text)
+			}
+		}
+	case []interface{}:
+		for _, item := range c {
+			if m, ok := item.(map[string]interface{}); ok && m["type"] == "text" {
+				if t, ok := m["text"].(string); ok {
+					fmt.Println(t)
+				}
+			}
+		}
 	}
 }

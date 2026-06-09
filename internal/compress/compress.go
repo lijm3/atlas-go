@@ -71,7 +71,12 @@ func Microcompact(messages []map[string]interface{}) {
 //
 // 对标 Python utils/compression.auto_compact。client 为 nil 时直接走截断兜底。
 // TODO(P4)：PreCompact 钩子（依赖 HookManager）。
-func AutoCompact(messages []map[string]interface{}, client *llm.Client, transcriptDir string) []map[string]interface{} {
+// Summarizer 抽象 AutoCompact 的 LLM 调用（*llm.Client 与 agent 包的 mock 都满足）。
+type Summarizer interface {
+	CallAPI(messages []map[string]interface{}, opts *llm.CallOptions) (*llm.Message, error)
+}
+
+func AutoCompact(messages []map[string]interface{}, client Summarizer, transcriptDir string) []map[string]interface{} {
 	// 1) 保存完整 transcript（失败不影响压缩）
 	transcriptPath := ""
 	if err := os.MkdirAll(transcriptDir, 0o755); err == nil {
