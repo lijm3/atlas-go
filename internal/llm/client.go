@@ -61,7 +61,7 @@ type CallOptions struct {
 }
 
 // CallAPI 调用 LLM（Anthropic Messages 兼容）。流式与非流式都返回等价的 *Message
-//（含 Content[] + StopReason）。对标 Python LLMClient.call_api。
+// （含 Content[] + StopReason）。对标 Python LLMClient.call_api。
 func (c *Client) CallAPI(messages []map[string]interface{}, opts *CallOptions) (*Message, error) {
 	if opts == nil {
 		opts = &CallOptions{}

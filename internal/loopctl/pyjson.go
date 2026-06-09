@@ -1,10 +1,10 @@
 // Package loopctl 是 Agent 循环控制工具集（对标 Python utils/loop_control.py）：
 //
-//	1) 工具结果状态化（ToolResult）
-//	2) 重复调用检测（LoopDetector）
-//	3) 无进展检测（ProgressTracker）
-//	4) 预算控制（BudgetController）
-//	5) 工具调用的简短渲染（FormatToolCalls）
+//  1. 工具结果状态化（ToolResult）
+//  2. 重复调用检测（LoopDetector）
+//  3. 无进展检测（ProgressTracker）
+//  4. 预算控制（BudgetController）
+//  5. 工具调用的简短渲染（FormatToolCalls）
 //
 // 本文件实现 PyDumps —— 复刻 Python
 //

@@ -169,7 +169,7 @@ func safeCallback(cb func(string), piece string) {
 }
 
 // mergePartialJSON 把累积的 partial_json 缓冲解析为 map；空或非法返回空 map
-//（对应 Python _merge_partial_json）。
+// （对应 Python _merge_partial_json）。
 func mergePartialJSON(buf string) map[string]interface{} {
 	if strings.TrimSpace(buf) == "" {
 		return map[string]interface{}{}

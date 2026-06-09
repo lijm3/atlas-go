@@ -246,7 +246,7 @@ func (a *MainAgent) runToolSafe(h tools.Tool, input map[string]interface{}) (out
 }
 
 // forceConclusion 强制收敛（对齐 Python _force_conclusion）：临时拼 <loop-guard>
-//（不写入持久 history）、禁用工具、逼出最终答复，仅把最终答复写入 messages。
+// （不写入持久 history）、禁用工具、逼出最终答复，仅把最终答复写入 messages。
 // TODO(P4)：GuardTriggered 钩子。
 func (a *MainAgent) forceConclusion(messages []map[string]interface{}, reason string) []map[string]interface{} {
 	guard := map[string]interface{}{

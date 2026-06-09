@@ -63,7 +63,7 @@ func (d *Dispatcher) Register(t Tool) {
 }
 
 // Handler 返回工具实例（含角色白名单判定）。不存在或被白名单禁止时返回 nil
-//（对应 Python get_handler 返回 None）。
+// （对应 Python get_handler 返回 None）。
 func (d *Dispatcher) Handler(name string) Tool {
 	if d.role != nil && !d.isAllowed(name) {
 		return nil
@@ -72,7 +72,7 @@ func (d *Dispatcher) Handler(name string) Tool {
 }
 
 // Schemas 返回提供给 LLM 的工具定义（已按角色白名单过滤），保持注册顺序
-//（对应 Python get_tools）。
+// （对应 Python get_tools）。
 func (d *Dispatcher) Schemas() []map[string]interface{} {
 	out := make([]map[string]interface{}, 0, len(d.order))
 	for _, name := range d.order {

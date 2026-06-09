@@ -14,6 +14,7 @@ import (
 	"atlas/internal/compress"
 	"atlas/internal/config"
 	"atlas/internal/llm"
+	"atlas/internal/managers"
 	"atlas/internal/role"
 	"atlas/internal/store"
 	"atlas/internal/tools"
@@ -72,8 +73,12 @@ func main() {
 	tools.RegisterTaskSubagentTool(d, func(prompt, at string) string {
 		return agent.RunSubagent(prompt, at, cfg.WorkDir, client, cfg)
 	})
+	bgMgr := managers.NewBackgroundManager(cfg.WorkDir)
+	tools.RegisterBackgroundTools(d, bgMgr)
+	teamMgr := managers.NewTeammateManager(st, client, cfg)
+	tools.RegisterTeammateTools(d, teamMgr, st)
 
-	mainAgent := agent.NewMainAgent(client, d, sysPrompt, st, todoMgr, cfg.TranscriptDir, cfg, nil)
+	mainAgent := agent.NewMainAgent(client, d, sysPrompt, st, todoMgr, cfg.TranscriptDir, cfg, bgMgr)
 
 	fmt.Println("atlas-go REPL（Go 全量迁移 · P3）")
 	fmt.Printf("  模型: %s  |  工具: %d 个  |  输入 /help 查看命令\n", cfg.ModelName, len(d.Schemas()))
@@ -95,7 +100,7 @@ func main() {
 		}
 
 		// 斜杠命令（在 REPL 处理，非 LLM 工具）
-		if handleSlash(query, st, d, client, cfg, &history) {
+		if handleSlash(query, st, d, teamMgr, client, cfg, &history) {
 			continue
 		}
 
@@ -110,8 +115,8 @@ func main() {
 }
 
 // handleSlash 处理斜杠命令，返回 true 表示已消费（不进对话）。
-func handleSlash(query string, st *store.Store, d *tools.Dispatcher, client *llm.Client,
-	cfg *config.Config, history *[]map[string]interface{}) bool {
+func handleSlash(query string, st *store.Store, d *tools.Dispatcher, teamMgr *managers.TeammateManager,
+	client *llm.Client, cfg *config.Config, history *[]map[string]interface{}) bool {
 	switch query {
 	case "/tasks":
 		out, _ := st.ListAll()
@@ -120,6 +125,8 @@ func handleSlash(query string, st *store.Store, d *tools.Dispatcher, client *llm
 		inbox, _ := st.ReadInbox("lead")
 		b, _ := json.MarshalIndent(inbox, "", "  ")
 		fmt.Println(string(b))
+	case "/team":
+		fmt.Println(teamMgr.List())
 	case "/role":
 		fmt.Printf("[role] %d 个工具可用\n", len(d.Schemas()))
 	case "/compact":
@@ -131,6 +138,7 @@ func handleSlash(query string, st *store.Store, d *tools.Dispatcher, client *llm
 		fmt.Println("命令:")
 		fmt.Println("  /tasks  - 列出所有任务")
 		fmt.Println("  /inbox  - 查看并清空 lead 收件箱")
+		fmt.Println("  /team   - 列出所有队友")
 		fmt.Println("  /role   - 显示可用工具数")
 		fmt.Println("  /compact- 手动压缩上下文")
 		fmt.Println("  /help   - 显示帮助")

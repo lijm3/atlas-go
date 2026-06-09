@@ -8,7 +8,7 @@ import (
 )
 
 // SafePath 把 p 解析到 workDir 内的绝对路径，防止 ../ 或绝对路径逃逸工作目录
-//（对标 Python safe_path：(WORKDIR/p).resolve() + is_relative_to(WORKDIR)）。
+// （对标 Python safe_path：(WORKDIR/p).resolve() + is_relative_to(WORKDIR)）。
 //
 // 与 Python 的差异：暂用 Clean + 前缀校验，不解析符号链接（Python resolve() 会
 // 解析 symlink）。这足以防 ../ 与绝对越界；symlink 逃逸防护标 TODO（后续用

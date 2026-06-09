@@ -23,9 +23,9 @@ type funcTool struct {
 	run    func(input map[string]interface{}) *loopctl.ToolResult
 }
 
-func (f *funcTool) Name() string                                          { return f.name }
-func (f *funcTool) Schema() map[string]interface{}                        { return f.schema }
-func (f *funcTool) Run(in map[string]interface{}) *loopctl.ToolResult     { return f.run(in) }
+func (f *funcTool) Name() string                                      { return f.name }
+func (f *funcTool) Schema() map[string]interface{}                    { return f.schema }
+func (f *funcTool) Run(in map[string]interface{}) *loopctl.ToolResult { return f.run(in) }
 
 // schema 是构造 Anthropic tool 定义的小助手。
 func schema(name, desc string, props map[string]interface{}, required ...string) map[string]interface{} {

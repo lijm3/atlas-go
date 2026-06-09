@@ -3,7 +3,7 @@ package tools
 import "atlas/internal/loopctl"
 
 // SubagentRunner 是子 Agent 执行器签名。由 agent 包注入，避免 tools→agent 循环依赖
-//（agent 包 import tools 用 Dispatcher；tools 不能反向 import agent）。
+// （agent 包 import tools 用 Dispatcher；tools 不能反向 import agent）。
 type SubagentRunner func(prompt, agentType string) string
 
 // RegisterTaskSubagentTool 注册 task 工具（派 Explore / general-purpose 子 Agent）。

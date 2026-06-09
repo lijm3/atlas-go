@@ -12,7 +12,7 @@ import (
 //
 // 与 Python 的差异：Python 的 task handler 返回裸 string，这里统一包成 ToolResult
 // 带 [DONE|CHANGED|NO_CHANGE] 状态前缀，符合 atlas「所有工具应返回 ToolResult」约定
-//（CLAUDE.md），让无进展检测与模型自抑制更准。
+// （CLAUDE.md），让无进展检测与模型自抑制更准。
 func RegisterTaskTools(d *Dispatcher, st *store.Store) {
 	d.Register(&funcTool{
 		name: "task_create",

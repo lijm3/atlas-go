@@ -21,7 +21,7 @@ func NewToolResult(content interface{}) *ToolResult {
 
 // statusLine 生成 "[DONE | CHANGED]" 形式的状态前缀。
 // 标志顺序与 Python 一致：DONE、CHANGED、ERROR，最后是 NO_CHANGE
-//（仅当既未变更也无错误时追加）。
+// （仅当既未变更也无错误时追加）。
 func (r *ToolResult) statusLine() string {
 	var flags []string
 	if r.Done {

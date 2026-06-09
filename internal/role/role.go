@@ -65,7 +65,7 @@ type Registry struct {
 }
 
 // LoadRegistry 扫描 rolesDir 下每个子目录的 role.yml。目录不存在时返回空 Registry
-//（允许在非 atlas 仓库 / 测试环境运行，对齐 Python 静默跳过）。
+// （允许在非 atlas 仓库 / 测试环境运行，对齐 Python 静默跳过）。
 func LoadRegistry(rolesDir string) (*Registry, error) {
 	reg := &Registry{profiles: map[string]*Profile{}}
 	entries, err := os.ReadDir(rolesDir)

@@ -62,7 +62,7 @@ func marshalBlockedBy(bl []int64) string {
 
 // taskJSON 复刻 Python json.dumps(dict, indent=2) 的输出（缩进 2、键序固定、不转义 HTML）。
 // 有意偏离：Python 默认 ensure_ascii=True 会把中文转 \uXXXX，这里保留中文原文
-//（对 LLM 更可读、不影响语义；纯 ASCII 时与 Python 字节一致）。
+// （对 LLM 更可读、不影响语义；纯 ASCII 时与 Python 字节一致）。
 func taskJSON(t Task) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
