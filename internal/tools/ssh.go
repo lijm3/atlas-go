@@ -577,8 +577,13 @@ func sshWrap(ok bool, output string, changed bool) *loopctl.ToolResult {
 	return &loopctl.ToolResult{Content: output, Changed: c, Done: true, Error: !ok}
 }
 
-// RegisterSSHTools 注册 8 个 ssh 工具（background_ssh_exec 依赖 BackgroundManager，P4 补）。
-func RegisterSSHTools(d *Dispatcher, workDir string) {
+// BackgroundSSHRunner 抽象 SSH 后台任务执行器（managers.BackgroundManager 满足）。
+type BackgroundSSHRunner interface {
+	RunSSH(host, command string, timeout int, execFn func(string, string, int) (bool, string)) string
+}
+
+// RegisterSSHTools 注册 ssh 工具。主 Agent 传入 BackgroundSSHRunner 时额外注册 background_ssh_exec。
+func RegisterSSHTools(d *Dispatcher, workDir string, bgRunners ...BackgroundSSHRunner) {
 	pool := newSSHPool(workDir)
 	reg := func(name, desc string, props map[string]interface{}, run func(map[string]interface{}) *loopctl.ToolResult, required ...string) {
 		d.Register(&funcTool{name: name, schema: schema(name, desc, props, required...), run: run})
@@ -674,4 +679,20 @@ func RegisterSSHTools(d *Dispatcher, workDir string) {
 			name, _ := in["name"].(string)
 			return &loopctl.ToolResult{Content: pool.unregisterRuntimeHost(name), Changed: true, Done: true}
 		}, "name")
+
+	if len(bgRunners) > 0 && bgRunners[0] != nil {
+		bg := bgRunners[0]
+		reg("background_ssh_exec", "在已登记的远程主机后台执行长时间 shell 命令。host 必须是 ssh_list_hosts 返回的 name 之一。",
+			map[string]interface{}{"host": strProp(), "command": strProp(), "timeout": intProp()},
+			func(in map[string]interface{}) *loopctl.ToolResult {
+				host, _ := in["host"].(string)
+				command, _ := in["command"].(string)
+				timeout := 600
+				if v, ok := toInt(in["timeout"]); ok && v > 0 {
+					timeout = v
+				}
+				out := bg.RunSSH(host, command, timeout, pool.exec)
+				return &loopctl.ToolResult{Content: out, Changed: true, Done: true}
+			}, "host", "command")
+	}
 }

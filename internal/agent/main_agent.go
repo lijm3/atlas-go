@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"atlas/internal/compress"
 	"atlas/internal/config"
+	"atlas/internal/hook"
 	"atlas/internal/llm"
 	"atlas/internal/loopctl"
 	"atlas/internal/store"
@@ -151,8 +153,8 @@ func (a *MainAgent) AgentLoop(messages []map[string]interface{}) []map[string]in
 			}
 		}
 
-		// 执行工具
-		results, usedTodo, manualCompress := a.executeTools(resp)
+		// 执行工具（rounds 1-based，喂给钩子的 HOOK_ROUND，对齐 Python _execute_tools(response, rounds)）
+		results, usedTodo, manualCompress := a.executeTools(resp, rounds)
 		totalToolCalls += len(toolCalls)
 
 		// 闸门 4：无进展检测
@@ -209,9 +211,9 @@ func (a *MainAgent) preprocess(messages []map[string]interface{}) []map[string]i
 
 // executeTools 执行本轮所有 tool_use（对齐 Python _execute_tools）。
 // 返回 tool_result 列表、是否调过 TodoWrite、是否调过 compress。
-// TODO(P4)：PreToolUse/PostToolUse 钩子；sidecar_blocks（read_image）。
-func (a *MainAgent) executeTools(resp *llm.Message) (results []map[string]interface{}, usedTodo, manualCompress bool) {
+func (a *MainAgent) executeTools(resp *llm.Message, round int) (results []map[string]interface{}, usedTodo, manualCompress bool) {
 	results = []map[string]interface{}{}
+	callIndex := 0
 	for _, block := range resp.Content {
 		if block.Type != "tool_use" {
 			continue
@@ -219,20 +221,62 @@ func (a *MainAgent) executeTools(resp *llm.Message) (results []map[string]interf
 		if block.Name == "compress" {
 			manualCompress = true
 		}
-		var content interface{}
-		if handler := a.dispatcher.Handler(block.Name); handler != nil {
-			content = a.runToolSafe(handler, block.Input)
-		} else {
-			content = "Unknown tool: " + block.Name
+		input := block.Input
+		pre := hook.FireHook(hook.PreToolUse, hook.HookContext{
+			AgentRole: "lead", CWD: a.cfg.WorkDir, ToolName: block.Name, ToolInput: input, Round: round, CallIndex: callIndex,
+		})
+		if pre.UpdatedInput != nil {
+			input = pre.UpdatedInput
 		}
+		if pre.Blocked {
+			results = append(results, map[string]interface{}{
+				"type": "tool_result", "tool_use_id": block.ID, "content": "Blocked by hook: " + pre.BlockReason,
+			})
+			callIndex++
+			continue
+		}
+		for _, msg := range pre.Messages {
+			results = append(results, map[string]interface{}{"type": "text", "text": msg})
+		}
+
+		start := time.Now()
+		result := a.runToolResult(block.Name, input)
+		content := result.ToLLMFormat()
 		results = append(results, map[string]interface{}{
 			"type": "tool_result", "tool_use_id": block.ID, "content": content,
 		})
+		if sidecar, ok := result.Metadata["sidecar_blocks"]; ok {
+			if blocks, ok := sidecar.([]map[string]interface{}); ok {
+				results = append(results, blocks...)
+			}
+		}
+
+		post := hook.FireHook(hook.PostToolUse, hook.HookContext{
+			AgentRole: "lead", CWD: a.cfg.WorkDir, ToolName: block.Name, ToolInput: input, Round: round, CallIndex: callIndex,
+			ToolOutputText: hook.StringifyToolOutput(content), ToolOutputStatus: hook.ExtractToolStatus(result), DurationMS: time.Since(start).Milliseconds(),
+		})
+		for _, msg := range post.Messages {
+			results = append(results, map[string]interface{}{"type": "text", "text": msg})
+		}
 		if block.Name == "TodoWrite" {
 			usedTodo = true
 		}
+		callIndex++
 	}
 	return
+}
+
+// runToolResult 执行工具并 recover 兜底，始终返回 ToolResult。
+func (a *MainAgent) runToolResult(name string, input map[string]interface{}) (out *loopctl.ToolResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = &loopctl.ToolResult{Content: fmt.Sprintf("Error: %v", r), Changed: false, Done: false, Error: true}
+		}
+	}()
+	if handler := a.dispatcher.Handler(name); handler != nil {
+		return handler.Run(input)
+	}
+	return &loopctl.ToolResult{Content: "Unknown tool: " + name, Changed: false, Done: true, Error: true}
 }
 
 // runToolSafe 执行工具并 recover 兜底（异常转字符串反馈给 LLM）。
@@ -247,8 +291,10 @@ func (a *MainAgent) runToolSafe(h tools.Tool, input map[string]interface{}) (out
 
 // forceConclusion 强制收敛（对齐 Python _force_conclusion）：临时拼 <loop-guard>
 // （不写入持久 history）、禁用工具、逼出最终答复，仅把最终答复写入 messages。
-// TODO(P4)：GuardTriggered 钩子。
 func (a *MainAgent) forceConclusion(messages []map[string]interface{}, reason string) []map[string]interface{} {
+	hook.FireHook(hook.GuardTriggered, hook.HookContext{
+		AgentRole: "lead", CWD: a.cfg.WorkDir, GuardReason: reason, GuardMetric: guardMetric(reason),
+	})
 	guard := map[string]interface{}{
 		"role": "user",
 		"content": "<loop-guard>\nStop tool usage now. Reason: " + reason +
@@ -263,4 +309,26 @@ func (a *MainAgent) forceConclusion(messages []map[string]interface{}, reason st
 		})
 	}
 	return append(messages, map[string]interface{}{"role": "assistant", "content": final.Content})
+}
+
+func guardMetric(reason string) string {
+	lower := strings.ToLower(reason)
+	switch {
+	case strings.Contains(lower, "maximum rounds"):
+		return "max_rounds"
+	case strings.Contains(lower, "maximum tool calls"):
+		return "max_tool_calls"
+	case strings.Contains(lower, "too many tool calls"):
+		return "tool_calls_per_round"
+	case strings.Contains(lower, "wall") || strings.Contains(lower, "timeout"):
+		return "wall_clock"
+	case strings.Contains(lower, "token"):
+		return "token_budget"
+	case strings.Contains(lower, "loop detected"):
+		return "loop_detected"
+	case strings.Contains(lower, "no progress"):
+		return "no_progress"
+	default:
+		return "other"
+	}
 }

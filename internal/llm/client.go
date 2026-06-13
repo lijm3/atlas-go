@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"atlas/internal/config"
+	"atlas/internal/hook"
 )
 
 // Client 是 LLM 客户端（对标 Python core/llm_client.py 的 LLMClient）。
@@ -116,6 +117,13 @@ func (c *Client) CallAPI(messages []map[string]interface{}, opts *CallOptions) (
 		req.Header.Set(k, v)
 	}
 
+	// LLMRequest 钩子：每次 LLM 调用前触发（observer-only；高频，性能敏感）。
+	// agent_role 固定 "lead"（共享 client 不感知调用方），对齐 Python core/llm_client.py。
+	started := time.Now()
+	hook.FireHook(hook.LLMRequest, hook.HookContext{
+		AgentRole: "lead", LLMModel: model, MessageCount: len(messages),
+	})
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求 LLM 失败: %w", err)
@@ -134,9 +142,39 @@ func (c *Client) CallAPI(messages []map[string]interface{}, opts *CallOptions) (
 		if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
 			return nil, fmt.Errorf("解析非流式响应失败: %w", err)
 		}
+		c.fireLLMResponse(&msg, started)
 		return &msg, nil
 	}
 
 	// 流式：交给 SSE 解析器累积。
-	return ConsumeStream(resp.Body, opts.TextDeltaCb)
+	msg, err := ConsumeStream(resp.Body, opts.TextDeltaCb)
+	if err != nil {
+		return nil, err
+	}
+	c.fireLLMResponse(msg, started)
+	return msg, nil
+}
+
+// fireLLMResponse 在 LLM 调用成功后触发 LLMResponse 钩子（对标 Python _fire_llm_response）。
+// 仅成功路径触发；失败（HTTP 错误 / 解析失败）不触发，与 Python 一致。
+func (c *Client) fireLLMResponse(msg *Message, started time.Time) {
+	if msg == nil {
+		return
+	}
+	model := msg.Model
+	if model == "" {
+		model = c.Model
+	}
+	in, out := 0, 0
+	if msg.Usage != nil {
+		in, out = msg.Usage.InputTokens, msg.Usage.OutputTokens
+	}
+	hook.FireHook(hook.LLMResponse, hook.HookContext{
+		AgentRole:       "lead",
+		LLMModel:        model,
+		LLMStopReason:   msg.StopReason,
+		LLMInputTokens:  in,
+		LLMOutputTokens: out,
+		LLMDurationMS:   time.Since(started).Milliseconds(),
+	})
 }

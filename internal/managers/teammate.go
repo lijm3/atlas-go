@@ -12,7 +12,9 @@ import (
 
 	"atlas/internal/compress"
 	"atlas/internal/config"
+	"atlas/internal/hook"
 	"atlas/internal/llm"
+	"atlas/internal/loopctl"
 	"atlas/internal/store"
 	"atlas/internal/tools"
 )
@@ -158,6 +160,9 @@ const teammateWorkRounds = 50
 func (tm *TeammateManager) loop(ctx context.Context, name, role, prompt string) {
 	defer tm.setStatus(name, "shutdown")
 
+	// 队友视角的 SessionStart（goroutine 启动即触发，对标 Python _loop_inner）
+	hook.FireHook(hook.SessionStart, hook.HookContext{AgentRole: name, CWD: tm.cfg.WorkDir})
+
 	teamName := tm.config.TeamName
 	sysPrompt := fmt.Sprintf("You are '%s', role: %s, team: %s. "+
 		"Use idle when done with current work. You may auto-claim tasks.", name, role, teamName)
@@ -211,17 +216,49 @@ func (tm *TeammateManager) loop(ctx context.Context, name, role, prompt string) 
 
 			results := []map[string]interface{}{}
 			idleRequested := false
+			callIndex := 0
 			for _, block := range resp.Content {
 				if block.Type != "tool_use" {
 					continue
 				}
-				content, idle := tm.execTeammateTool(d, name, block)
+				input := block.Input
+				pre := hook.FireHook(hook.PreToolUse, hook.HookContext{
+					AgentRole: name, CWD: tm.cfg.WorkDir, ToolName: block.Name, ToolInput: input,
+					Round: i + 1, CallIndex: callIndex,
+				})
+				if pre.UpdatedInput != nil {
+					input = pre.UpdatedInput
+				}
+				if pre.Blocked {
+					results = append(results, map[string]interface{}{
+						"type": "tool_result", "tool_use_id": block.ID, "content": "Blocked by hook: " + pre.BlockReason,
+					})
+					callIndex++
+					continue
+				}
+				for _, msg := range pre.Messages {
+					results = append(results, map[string]interface{}{"type": "text", "text": msg})
+				}
+
+				start := time.Now()
+				result, idle := tm.execTeammateTool(d, name, block.Name, input)
 				if idle {
 					idleRequested = true
 				}
+				content := result.ToLLMFormat()
 				results = append(results, map[string]interface{}{
 					"type": "tool_result", "tool_use_id": block.ID, "content": content,
 				})
+				post := hook.FireHook(hook.PostToolUse, hook.HookContext{
+					AgentRole: name, CWD: tm.cfg.WorkDir, ToolName: block.Name, ToolInput: input,
+					Round: i + 1, CallIndex: callIndex,
+					ToolOutputText: hook.StringifyToolOutput(content), ToolOutputStatus: hook.ExtractToolStatus(result),
+					DurationMS: time.Since(start).Milliseconds(),
+				})
+				for _, msg := range post.Messages {
+					results = append(results, map[string]interface{}{"type": "text", "text": msg})
+				}
+				callIndex++
 			}
 			messages = append(messages, map[string]interface{}{"role": "user", "content": results})
 			if idleRequested {
@@ -296,32 +333,32 @@ func (tm *TeammateManager) readInbox(name string) []map[string]interface{} {
 	return msgs
 }
 
-// execTeammateTool 执行队友的一个工具调用，返回 (content, 是否请求 idle)。
+// execTeammateTool 执行队友的一个工具调用，返回 (ToolResult, 是否请求 idle)。
 // idle/claim_task/send_message 是队友特定语义（owner/sender 都是队友自己），其余走 Dispatcher。
-func (tm *TeammateManager) execTeammateTool(d *tools.Dispatcher, name string, block llm.ContentBlock) (content interface{}, idle bool) {
+func (tm *TeammateManager) execTeammateTool(d *tools.Dispatcher, selfName, toolName string, input map[string]interface{}) (out *loopctl.ToolResult, idle bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			content = fmt.Sprintf("Tool %s failed: %v", block.Name, r)
+			out = &loopctl.ToolResult{Content: fmt.Sprintf("Tool %s failed: %v", toolName, r), Error: true}
 		}
 	}()
-	switch block.Name {
+	switch toolName {
 	case "idle":
-		return "Entering idle phase.", true
+		return &loopctl.ToolResult{Content: "Entering idle phase.", Done: true}, true
 	case "claim_task":
-		tid, _ := block.Input["task_id"].(float64)
-		out, _ := tm.store.Claim(int64(tid), name) // owner = 队友名（非 lead）
-		return out, false
+		tid, _ := input["task_id"].(float64)
+		res, _ := tm.store.Claim(int64(tid), selfName) // owner = 队友名（非 lead）
+		return &loopctl.ToolResult{Content: res, Changed: true, Done: true}, false
 	case "send_message":
-		to, _ := block.Input["to"].(string)
-		c, _ := block.Input["content"].(string)
-		out, _ := tm.store.Send(name, to, c, "message", nil)
-		return out, false
+		to, _ := input["to"].(string)
+		c, _ := input["content"].(string)
+		res, _ := tm.store.Send(selfName, to, c, "message", nil)
+		return &loopctl.ToolResult{Content: res, Changed: true, Done: true}, false
 	default:
-		h := d.Handler(block.Name)
+		h := d.Handler(toolName)
 		if h == nil {
-			return "Unknown tool: " + block.Name, false
+			return &loopctl.ToolResult{Content: "Unknown tool: " + toolName, Done: true, Error: true}, false
 		}
-		return h.Run(block.Input).ToLLMFormat(), false
+		return h.Run(input), false
 	}
 }
 

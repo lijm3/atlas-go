@@ -4,7 +4,7 @@
 > 本文件记录**已完成功能**与剩余工作，作为版本控制内的进度凭据。
 > 迁移方案见 Python 仓库 `docs/Go 全量迁移方案.md`（决策于 2026-06-01）。
 >
-> **最后更新**：2026-06-09 · 对应提交 `200f329`
+> **最后更新**：2026-06-13 · 对应提交 `200f329` 之后的 hook 收尾轮
 
 ## 背景与铁律
 
@@ -23,9 +23,10 @@
 | P2尾 | 持久化 `store`（modernc.org/sqlite）+ task 5 工具 | ✅ |
 | 阶段B | `compress` + `role` + TodoWrite/load_skill/compress 工具 | ✅ |
 | P3 | 主循环 `agent`（四闸门）+ subagent + REPL | ✅ |
-| P4 | 并发 managers：background + teammate（goroutine 替线程） | ✅（核心，hook 待补） |
+| P4 | 并发 managers：background + teammate（goroutine 替线程） | ✅ |
+| 阶段E | hook 机制（11 事件接 6 处）+ read_image + background_ssh_exec | ✅ |
 | P5 | 桌面壳（Wails / HTTP-SSE） | ❌ 后续 |
-| P6 | 打包（go:embed roles + 单 exe） | ❌ 后续 |
+| P6 | 打包（go:embed roles + 单 exe） | ⏳ embed 资源(`assets.go`)已埋，回退接线待做 |
 
 ## 已完成功能（逐子系统）
 
@@ -50,20 +51,20 @@
 ### 4. 工具系统 `internal/tools`（对标 `tools/`）
 - `Tool` 接口（`Name()`/`Schema()`/`Run()` 绑定）+ `funcTool` 适配器：从结构上消除 Python `get_handler`/`get_tools` 漏改双改的隐患。
 - `Dispatcher` + **三层白名单**（tier1 / role pack / teammate）+ `RoleProfile` 注入。
-- **主 Agent（lead）可见 46 个工具**：
+- **主 Agent（lead）可见 49 个工具**：
 
 | 类别 | 数量 | 工具 |
 |------|------|------|
-| base | 4 | bash / read_file / write_file / edit_file |
+| base | 5 | bash / read_file / write_file / edit_file / **read_image**（base64 + sidecar_blocks） |
 | git | 17 | status/diff/log/add/commit/branch… 受控入口，永不传 `--no-verify` |
-| ssh | 8 | exec/read/write/upload/download… 用 `x/crypto/ssh`+`pkg/sftp` 替 paramiko |
+| ssh | 9 | exec/read/write/upload/download… + **background_ssh_exec**；用 `x/crypto/ssh`+`pkg/sftp` 替 paramiko |
 | task（持久） | 5 | task_create / task_get / task_update / task_list / claim_task |
 | task（子 Agent） | 1 | task（派 Explore / general-purpose） |
 | compress | 1 | compress（主循环特例捕获 manual_compress） |
 | TodoWrite | 1 | 会话内任务清单（≤20 项 / ≤1 个 in_progress） |
 | load_skill | 1 | 按需加载 `skills/` 下 SKILL.md |
 | background | 2 | background_run / check_background |
-| teammate | 6 | spawn_teammate / list_teammates / send_message / read_inbox / broadcast / shutdown_request |
+| teammate | 7 | spawn_teammate / list_teammates / send_message / read_inbox / broadcast / shutdown_request / idle |
 
 - 安全：所有文件工具过 `pathutil.SafePath`（`is_relative_to(WORKDIR)` 防逃逸）；`run_bash` 黑名单（`rm -rf /` / `sudo` / `shutdown`…）。
 
@@ -99,6 +100,22 @@
 - 装配 store/role/dispatcher/managers/MainAgent；斜杠命令 `/help /tasks /inbox /team /role /compact`。
 - **真实对话冒烟通过**：claude-haiku 模型，`/help` → LLM 调 `task_create` → 持久化 → Python 读回，端到端链路打通。
 
+### 11. 钩子机制 `internal/hook`（对标 `managers/hook_manager.py`）
+- **11 事件**：`SessionStart / PreToolUse / PostToolUse / UserPromptSubmit / Stop / SessionEnd / SubagentStop / PreCompact / LLMRequest / LLMResponse / GuardTriggered`。
+- 协议复刻：`os/exec` 跑钩子命令（Windows 走 `cmd /c` 原始 CmdLine passthrough，对齐 Python `shell=True`）；exit `0`(结构化 stdout：updatedInput/additionalContext/permissionDecision) / `1`(阻断，仅 PreToolUse·UserPromptSubmit；其余降级注入) / `2`(stderr 注入) / 其它按 0。
+- 启用门：`.claude/.claude_trusted`（或 `sdk_mode`）受信 + `.claude/hooks.json`（回退 `.hooks.json`）至少注册一个事件；任一不满足**零开销静默跳过**。
+- env 注入按事件分组（`HOOK_EVENT / HOOK_AGENT_ROLE / HOOK_TOOL_* / HOOK_ROUND / HOOK_CALL_INDEX / HOOK_OUTPUT_STATUS / HOOK_LLM_* / HOOK_GUARD_*` 等），值上限 `HOOK_ENV_VALUE_MAX`。
+- 超时默认 30s、`SessionEnd` 1.5s；Windows 超时只杀 shell、孤儿持有管道写端时放弃输出收尾（不阻塞退出）。全局实例 `SetCurrentHookManager`+`FireHook` 供 llm/compress 等跨模块触发。
+- **接入 6 处**：main_agent（PreToolUse/PostToolUse 带 round+call_index、GuardTriggered）、subagent（同前 + SubagentStop）、teammate（SessionStart + 工具钩子）、repl（SessionStart/UserPromptSubmit 可阻断/Stop/SessionEnd）、llm_client（LLMRequest/LLMResponse 仅成功路径）、compress（PreCompact 落盘+摘要之前）。
+- 阻断的工具调用**仍计入** `MAX_TOOL_CALLS` / `LoopDetector`（记录与计数在 executeTools 之前，防钩子绕过 loop guard）。
+- **对拍要点**：`ExtractToolStatus` 优先级 `done>error>changed>NO_CHANGE` 与 Python `_extract_status` 一致；`guardMetric` 8 类分类对拍 `_classify_guard_reason`；HOOK_ROUND lead/subagent/teammate 均传 1-based（对齐 Python `rounds`/`sub_call_llm`/`round_idx`）。
+- **有意偏离**：`HOOK_CWD` 在所有事件发射（对齐 Python CLAUDE.md「公共变量」契约），而 Python 实现仅 SessionStart 发射——后者是 Python 偏离自身文档的 latent bug，Go 不复制。
+- 端到端验证：`hook_test.go`（trustedWorkdir + hooks.json + dumpenv 覆盖 env 注入/exit 码/matcher/阻断/结构化 stdout/信任门/超时）+ REPL 实跑（SessionStart 钩子写 marker `SessionStart-lead` 确认接线 + env 注入）。
+
+### 12. 图片 `internal/imageutil`（对标 `utils/image_utils.py`）
+- `FileToImageBlock`：`safe_path` 限工作区内 → MIN(100B)/MAX(5MB) 边界 → base64 → Anthropic image block `{type:image,source:{type:base64,media_type,data}}`；白名单 png/jpeg/webp/gif。
+- `read_image` 工具把 image block 放进 `ToolResult.Metadata["sidecar_blocks"]`，由 main_agent/subagent 在 tool_result 同级追加（对齐 Python `_execute_tools`）；Explore/general 子 Agent 均放行（对齐 Python subagent）。
+
 ## 外部依赖（全纯 Go，零 cgo 保持）
 
 | 依赖 | 用途 |
@@ -111,23 +128,23 @@
 
 ## 测试与验证状态
 
-- `CGO_ENABLED=0 go test ./...`：**11 个内部包全绿**（loopctl/llm/tools/config/store/compress/role/agent/managers 等）。
-- 单测覆盖：四闸门触发轮次、pyjson 字节级、SSE 解析、store CRUD + 依赖解锁、白名单、自动认领、压缩三函数等。
+- `CGO_ENABLED=0 go test ./...`：**12 个内部包全绿**（loopctl/llm/tools/config/store/compress/role/agent/managers/hook 等）。
+- 单测覆盖：四闸门触发轮次、pyjson 字节级、SSE 解析、store CRUD + 依赖解锁、白名单、自动认领、压缩三函数、hook 全协议（env/exit 码/阻断/结构化 stdout/信任门/超时）、guardMetric 分类、background_ssh_exec 注册、subagent read_image 放行等。
 - 交叉验证：与运行中 Python 共用 `.gena.db`（store 层字节兼容）。
-- 真实冒烟：atlas-repl + claude-haiku 端到端对话 + 工具调用 + 持久化。
+- 真实冒烟：atlas-repl + claude-haiku 端到端对话 + bash 工具调用 + 持久化；REPL SessionStart 钩子端到端触发（marker `SessionStart-lead`）。
 - 零 cgo 复验：`atlas-repl.exe` 单 exe，无外部运行时 DLL。
 
 ## 剩余工作
 
-1. **hook 机制**（11 事件 + `os/exec` 协议 + `HOOK_*` env + exit 0/1/2）——接入 main_agent / subagent / teammate / repl / llm / compress 六处；独立子系统，接入三处稳定循环有回归风险，宜专门做。
-2. **read_image**（依赖 image_utils，`base.go` 已标 TODO）。
-3. **ssh 真机端到端验证**（单测仅覆盖黑名单 / 路径白名单 / host 注册）。
-4. **P5 桌面壳**（Wails，定 HTTP/SSE 前端零改架构，最大不确定性）。
-5. **P6 打包**（`//go:embed roles` 消除 _MEIPASS、单 exe）。
+1. **ssh 真机端到端验证**（单测仅覆盖黑名单 / 路径白名单 / host 注册；`background_ssh_exec` 已注册但真机未验）。
+2. **P6 embed 回退接线**：`assets.go` 已 `//go:embed all:roles` 埋入 `RolesFS`，但 `role.go` 尚无 `LoadRegistryFS`、main.go 仍只从磁盘 `roles/` 读——frozen 单 exe 的角色回退待接。
+3. **P5 桌面壳**（Wails，定 HTTP/SSE 前端零改架构，最大不确定性）。
+4. **P6 打包**（单 exe 自包含，依赖 #2 的 embed 回退）。
 
 ## 提交链
 
 ```
+9fffc8e 添加迁移进度文档 PROGRESS.md
 200f329 实现并发 managers：background + teammate（阶段 D 主体，P4）
 3d1ca08 实现主循环 + subagent + REPL（阶段 C，P3 集成核心）
 2b9e11b 实现 compress / role / 剩余 tier1 工具（阶段 B）

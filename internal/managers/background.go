@@ -95,6 +95,49 @@ func (b *BackgroundManager) exec(tid, command string, timeout int) {
 	}
 }
 
+// RunSSH 在后台执行远程 SSH 命令。execFn 由 tools/ssh.go 注入，复用既有 SSH pool、凭据与安全检查。
+func (b *BackgroundManager) RunSSH(host, command string, timeout int, execFn func(string, string, int) (bool, string)) string {
+	if timeout <= 0 {
+		timeout = 600
+	}
+	b.mu.Lock()
+	b.counter++
+	tid := fmt.Sprintf("ssh-%d", b.counter)
+	b.tasks[tid] = &bgTask{status: "running", command: fmt.Sprintf("[%s] %s", host, command)}
+	b.order = append(b.order, tid)
+	b.mu.Unlock()
+
+	go b.execSSH(tid, host, command, timeout, execFn)
+	return fmt.Sprintf("Background SSH task %s started on %s: %s", tid, host, truncateRunes(command, 60))
+}
+
+func (b *BackgroundManager) execSSH(tid, host, command string, timeout int, execFn func(string, string, int) (bool, string)) {
+	status, result := "error", ""
+	if execFn == nil {
+		result = "missing ssh executor"
+	} else {
+		ok, out := execFn(host, command, timeout)
+		if ok {
+			status = "completed"
+		}
+		result = out
+	}
+	if result == "" {
+		result = "(no output)"
+	}
+	result = truncateRunes(result, 50000)
+
+	b.mu.Lock()
+	b.tasks[tid].status = status
+	b.tasks[tid].result = result
+	b.mu.Unlock()
+
+	select {
+	case b.notifs <- map[string]interface{}{"task_id": tid, "status": status, "result": truncateRunes(result, 500)}:
+	default:
+	}
+}
+
 // Check 查询任务状态（tid 为空时列出全部，对标 Python check）。
 func (b *BackgroundManager) Check(tid string) string {
 	b.mu.Lock()

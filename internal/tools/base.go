@@ -11,20 +11,18 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"atlas/internal/imageutil"
 	"atlas/internal/loopctl"
 	"atlas/internal/pathutil"
 )
 
 // RegisterBaseTools 注册 base 工具集（对标 Python tools/base_tools.py）到分发器。
-//
-// 已搬：bash / read_file / write_file / edit_file。
-// TODO(P2): read_image —— 依赖 image_utils（base64 + media_type + sidecar_blocks），
-// 随 image 透传一并迁移，不会丢失。
 func RegisterBaseTools(d *Dispatcher, workDir string) {
 	d.Register(&bashTool{workDir: workDir})
 	d.Register(&readFileTool{workDir: workDir})
 	d.Register(&writeFileTool{workDir: workDir})
 	d.Register(&editFileTool{workDir: workDir})
+	d.Register(&readImageTool{workDir: workDir})
 }
 
 // ---- bash ----
@@ -212,6 +210,37 @@ func (t *editFileTool) Run(input map[string]interface{}) *loopctl.ToolResult {
 		return errResult("错误: %v", err)
 	}
 	return &loopctl.ToolResult{Content: fmt.Sprintf("已编辑 %s", path), Changed: true, Done: true}
+}
+
+// ---- read_image ----
+
+type readImageTool struct{ workDir string }
+
+func (t *readImageTool) Name() string { return "read_image" }
+
+func (t *readImageTool) Schema() map[string]interface{} {
+	return map[string]interface{}{
+		"name": "read_image", "description": "Load a local image (PNG/JPEG/WEBP/GIF) so the model can see it. Use for screenshots, diagrams, or any visual the user asked about.",
+		"input_schema": map[string]interface{}{
+			"type":       "object",
+			"properties": map[string]interface{}{"path": map[string]interface{}{"type": "string"}},
+			"required":   []string{"path"},
+		},
+	}
+}
+
+func (t *readImageTool) Run(input map[string]interface{}) *loopctl.ToolResult {
+	path, _ := input["path"].(string)
+	block, size, mediaType, err := imageutil.FileToImageBlock(t.workDir, path)
+	if err != nil {
+		return &loopctl.ToolResult{Content: fmt.Sprintf("错误: %v", err), Changed: false, Done: true, Error: true}
+	}
+	return &loopctl.ToolResult{
+		Content:  fmt.Sprintf("已加载图片 %s（%s, ~%dB），见下方 image block。", path, mediaType, size),
+		Changed:  false,
+		Done:     true,
+		Metadata: map[string]interface{}{"sidecar_blocks": []map[string]interface{}{block}},
+	}
 }
 
 // ---- 辅助 ----

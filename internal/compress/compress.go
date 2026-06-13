@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"atlas/internal/hook"
 	"atlas/internal/llm"
 )
 
@@ -70,13 +71,17 @@ func Microcompact(messages []map[string]interface{}) {
 //   - LLM 摘要失败/空 → 截断兜底（保留最后 6 条原文）
 //
 // 对标 Python utils/compression.auto_compact。client 为 nil 时直接走截断兜底。
-// TODO(P4)：PreCompact 钩子（依赖 HookManager）。
 // Summarizer 抽象 AutoCompact 的 LLM 调用（*llm.Client 与 agent 包的 mock 都满足）。
 type Summarizer interface {
 	CallAPI(messages []map[string]interface{}, opts *llm.CallOptions) (*llm.Message, error)
 }
 
 func AutoCompact(messages []map[string]interface{}, client Summarizer, transcriptDir string) []map[string]interface{} {
+	// PreCompact 钩子：在落盘和摘要之前触发，给外部审计 / 落盘一次机会（对齐 Python）。
+	hook.FireHook(hook.PreCompact, hook.HookContext{
+		AgentRole: "lead", MessageCount: len(messages), TokenEstimate: EstimateTokens(messages),
+	})
+
 	// 1) 保存完整 transcript（失败不影响压缩）
 	transcriptPath := ""
 	if err := os.MkdirAll(transcriptDir, 0o755); err == nil {

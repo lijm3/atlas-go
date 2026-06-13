@@ -4,8 +4,10 @@ package agent
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"atlas/internal/config"
+	"atlas/internal/hook"
 	"atlas/internal/llm"
 	"atlas/internal/loopctl"
 	"atlas/internal/tools"
@@ -32,7 +34,7 @@ const sysPromptGeneral = "You are a subagent in general-purpose mode with read A
 // 这样精确复刻 Python subagent 的工具子集（如 git 只给 add/commit/stash/branch_create）。
 func subagentDispatcher(workDir string, generalPurpose bool) *tools.Dispatcher {
 	core := []string{
-		"bash", "read_file", // read_image 待 image_utils 迁移（本轮略）
+		"bash", "read_file", "read_image", // Explore/general 两模式都给 read_image（对齐 Python subagent）
 		"ssh_exec", "ssh_read", "ssh_list_hosts",
 		"git_status", "git_current_branch", "git_diff", "git_log", "git_show",
 		"git_blame", "git_branch_list", "git_remote_list", "git_tag_list",
@@ -53,7 +55,6 @@ func subagentDispatcher(workDir string, generalPurpose bool) *tools.Dispatcher {
 
 // RunSubagent 派生子 Agent 执行隔离任务，返回工作摘要（对标 Python run_subagent）。
 // 30 轮硬上限 + LoopDetector + ProgressTracker，无 BudgetController（短任务）。
-// TODO(P4)：钩子（PreToolUse/PostToolUse/SubagentStop/GuardTriggered）。
 func RunSubagent(prompt, agentType, workDir string, client llmCaller, cfg *config.Config) string {
 	generalPurpose := agentType != "Explore"
 	sysPrompt := sysPromptExplore
@@ -70,8 +71,10 @@ func RunSubagent(prompt, agentType, workDir string, client llmCaller, cfg *confi
 	var resp *llm.Message
 	forcedStop := ""
 	outcome := ""
+	roundsRun := 0
 
 	for round := 0; round < subMaxRounds; round++ {
+		roundsRun = round + 1
 		r, err := client.CallAPI(subMsgs, &llm.CallOptions{System: sysPrompt, Tools: toolSchemas, MaxTokens: 8000})
 		if err != nil {
 			outcome = fmt.Sprintf("(subagent LLM error: %v)", err)
@@ -97,17 +100,53 @@ func RunSubagent(prompt, agentType, workDir string, client llmCaller, cfg *confi
 			break
 		}
 
-		// 执行工具（每个 block recover 兜底，错误转 tool_result 反馈给 LLM）
+		// 执行工具（PreToolUse/PostToolUse 钩子 + 每个 block recover 兜底）
 		results := []map[string]interface{}{}
+		callIndex := 0
 		for _, block := range resp.Content {
 			if block.Type != "tool_use" {
 				continue
 			}
-			results = append(results, map[string]interface{}{
-				"type":        "tool_result",
-				"tool_use_id": block.ID,
-				"content":     executeSubTool(d, block),
+			input := block.Input
+			pre := hook.FireHook(hook.PreToolUse, hook.HookContext{
+				AgentRole: "subagent", CWD: workDir, ToolName: block.Name, ToolInput: input,
+				Round: roundsRun, CallIndex: callIndex,
 			})
+			if pre.UpdatedInput != nil {
+				input = pre.UpdatedInput
+			}
+			if pre.Blocked {
+				results = append(results, map[string]interface{}{
+					"type": "tool_result", "tool_use_id": block.ID, "content": "Blocked by hook: " + pre.BlockReason,
+				})
+				callIndex++
+				continue
+			}
+			for _, msg := range pre.Messages {
+				results = append(results, map[string]interface{}{"type": "text", "text": msg})
+			}
+
+			start := time.Now()
+			result := runSubToolResult(d, block.Name, input)
+			content := result.ToLLMFormat()
+			results = append(results, map[string]interface{}{
+				"type": "tool_result", "tool_use_id": block.ID, "content": content,
+			})
+			if sidecar, ok := result.Metadata["sidecar_blocks"]; ok {
+				if blocks, ok := sidecar.([]map[string]interface{}); ok {
+					results = append(results, blocks...)
+				}
+			}
+			post := hook.FireHook(hook.PostToolUse, hook.HookContext{
+				AgentRole: "subagent", CWD: workDir, ToolName: block.Name, ToolInput: input,
+				Round: roundsRun, CallIndex: callIndex,
+				ToolOutputText: hook.StringifyToolOutput(content), ToolOutputStatus: hook.ExtractToolStatus(result),
+				DurationMS: time.Since(start).Milliseconds(),
+			})
+			for _, msg := range post.Messages {
+				results = append(results, map[string]interface{}{"type": "text", "text": msg})
+			}
+			callIndex++
 		}
 		subMsgs = append(subMsgs, map[string]interface{}{"role": "user", "content": results})
 
@@ -120,6 +159,10 @@ func RunSubagent(prompt, agentType, workDir string, client llmCaller, cfg *confi
 
 	// 触发防护 → 无工具最终总结（不污染 subMsgs）
 	if outcome == "" && forcedStop != "" && resp != nil {
+		hook.FireHook(hook.GuardTriggered, hook.HookContext{
+			AgentRole: "subagent", CWD: workDir,
+			GuardReason: forcedStop, GuardMetric: guardMetric(forcedStop),
+		})
 		guard := map[string]interface{}{
 			"role": "user",
 			"content": "<loop-guard>\nStop tool usage. Reason: " + forcedStop +
@@ -146,21 +189,25 @@ func RunSubagent(prompt, agentType, workDir string, client llmCaller, cfg *confi
 			outcome = "(subagent failed)"
 		}
 	}
+	hook.FireHook(hook.SubagentStop, hook.HookContext{
+		AgentRole: "subagent", CWD: workDir, AgentType: agentType,
+		Outcome: outcome, Round: roundsRun, GuardReason: forcedStop,
+	})
 	return outcome
 }
 
-// executeSubTool 执行一个子 Agent 工具调用，返回 ToLLMFormat 结果（recover 兜底）。
-func executeSubTool(d *tools.Dispatcher, block llm.ContentBlock) (out interface{}) {
+// runSubToolResult 执行一个子 Agent 工具调用，返回 ToolResult（recover 兜底）。
+func runSubToolResult(d *tools.Dispatcher, name string, input map[string]interface{}) (out *loopctl.ToolResult) {
 	defer func() {
 		if r := recover(); r != nil {
-			out = fmt.Sprintf("Tool %s failed: %v", block.Name, r)
+			out = &loopctl.ToolResult{Content: fmt.Sprintf("Tool %s failed: %v", name, r), Error: true}
 		}
 	}()
-	handler := d.Handler(block.Name)
+	handler := d.Handler(name)
 	if handler == nil {
-		return "Unknown tool: " + block.Name
+		return &loopctl.ToolResult{Content: "Unknown tool: " + name, Done: true, Error: true}
 	}
-	return handler.Run(block.Input).ToLLMFormat()
+	return handler.Run(input)
 }
 
 // extractText 拼接 content 里所有 text block 的文本。

@@ -128,8 +128,8 @@ func TestDispatcherNilRoleAllOpen(t *testing.T) {
 	if d.Handler("bash") == nil {
 		t.Error("nil role 应全开，bash 不应被禁")
 	}
-	if n := len(d.Schemas()); n != 4 {
-		t.Errorf("应注册 4 个 base 工具，得到 %d", n)
+	if n := len(d.Schemas()); n != 5 {
+		t.Errorf("应注册 5 个 base 工具，得到 %d", n)
 	}
 }
 
@@ -152,5 +152,29 @@ func TestDispatcherRoleWhitelist(t *testing.T) {
 	}
 	if n := len(d2.Schemas()); n != 1 {
 		t.Errorf("白名单过滤后应只剩 1 个(read_file)，得到 %d", n)
+	}
+}
+
+// fakeBGRunner 满足 BackgroundSSHRunner，仅用于断言 background_ssh_exec 是否被注册。
+type fakeBGRunner struct{}
+
+func (fakeBGRunner) RunSSH(host, command string, timeout int, execFn func(string, string, int) (bool, string)) string {
+	return "ok"
+}
+
+// TestBackgroundSSHExecRegistration 锁定 main.go 的接线 bug：只有把 BackgroundSSHRunner
+// 传给 RegisterSSHTools，background_ssh_exec 才会注册；不传则该工具不存在（曾是死代码）。
+func TestBackgroundSSHExecRegistration(t *testing.T) {
+	// 不传 runner → background_ssh_exec 不应注册
+	d1 := NewDispatcher(&RoleProfile{EnableSSH: true})
+	RegisterSSHTools(d1, t.TempDir())
+	if d1.Handler("background_ssh_exec") != nil {
+		t.Error("未传 BackgroundSSHRunner 时不应注册 background_ssh_exec")
+	}
+	// 传 runner → background_ssh_exec 应注册且白名单(EnableSSH)放行
+	d2 := NewDispatcher(&RoleProfile{EnableSSH: true})
+	RegisterSSHTools(d2, t.TempDir(), fakeBGRunner{})
+	if d2.Handler("background_ssh_exec") == nil {
+		t.Error("传入 BackgroundSSHRunner 后 background_ssh_exec 应注册并放行")
 	}
 }

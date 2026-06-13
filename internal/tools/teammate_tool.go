@@ -91,4 +91,11 @@ func RegisterTeammateTools(d *Dispatcher, ctrl TeammateController, st *store.Sto
 			return &loopctl.ToolResult{Content: out, Changed: true, Done: true}
 		},
 	})
+	d.Register(&funcTool{
+		name:   "idle",
+		schema: schema("idle", "Enter idle state.", map[string]interface{}{}),
+		run: func(in map[string]interface{}) *loopctl.ToolResult {
+			return &loopctl.ToolResult{Content: "Lead does not idle.", Changed: false, Done: true}
+		},
+	})
 }
