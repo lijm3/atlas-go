@@ -6,10 +6,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"atlas"
 	"atlas/internal/agent"
 	"atlas/internal/compress"
 	"atlas/internal/config"
@@ -53,11 +55,25 @@ func main() {
 	todoMgr := tools.NewTodoManager()
 	skillLoader := tools.NewSkillLoader(cfg.SkillsDir)
 
-	// 角色（MVP 仅 coding；失败回退 no-role）
+	// 角色（MVP 仅 coding；失败回退 no-role）。优先磁盘 WORKDIR/roles/（开发模式，改 role.yml
+	// 即时生效）；该目录不存在时回退编译期 //go:embed 的 RolesFS（单 exe 自包含，对齐 Python
+	// role_registry 的 _MEIPASS 分支）。
 	var roleProfile *tools.RoleProfile
 	var sysPrompt string
-	reg, regErr := role.LoadRegistry(filepath.Join(cfg.WorkDir, "roles"))
-	if regErr == nil {
+	var reg *role.Registry
+	var regErr error
+	rolesDir := filepath.Join(cfg.WorkDir, "roles")
+	if _, statErr := os.Stat(rolesDir); statErr == nil {
+		reg, regErr = role.LoadRegistry(rolesDir)
+	} else if sub, subErr := fs.Sub(atlas.RolesFS, "roles"); subErr == nil {
+		reg, regErr = role.LoadRegistryFS(sub)
+		if regErr == nil {
+			fmt.Println("[atlas] 磁盘无 roles/，已回退编译期内嵌角色")
+		}
+	} else {
+		regErr = subErr
+	}
+	if regErr == nil && reg != nil {
 		if p, perr := reg.Get("coding"); perr == nil {
 			roleProfile = p.ToolsProfile()
 			sysPrompt = p.RenderSystemPrompt(cfg.WorkDir, skillLoader.Descriptions(), agent.LoopGuardTail(cfg))

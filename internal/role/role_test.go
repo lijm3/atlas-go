@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func writeRole(t *testing.T, rolesDir, name, yml string) {
@@ -94,5 +95,30 @@ func TestRealCodingRoleYAML(t *testing.T) {
 	}
 	if !p.EnableGit || !p.EnableSSH {
 		t.Error("真实 coding 应开 git/ssh")
+	}
+}
+
+// TestLoadRegistryFS 验证从内存 fs.FS（与 embed 回退共用同一入口）加载角色：多角色、
+// 子目录遍历、bool 解析均与磁盘路径一致。
+func TestLoadRegistryFS(t *testing.T) {
+	fsys := fstest.MapFS{
+		"coding/role.yml": &fstest.MapFile{Data: []byte("name: coding\n" +
+			"display_name: \"编程助手\"\n" +
+			"tools:\n  enable_git: true\n  enable_ssh: true\n")},
+		"other/role.yml": &fstest.MapFile{Data: []byte("name: other\ndisplay_name: \"其他\"\n")},
+	}
+	reg, err := LoadRegistryFS(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reg.List(); len(got) != 2 {
+		t.Fatalf("应加载 2 个角色，得到 %v", got)
+	}
+	p, err := reg.Get("coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.EnableGit || !p.EnableSSH {
+		t.Error("coding 应开 git/ssh")
 	}
 }

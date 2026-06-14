@@ -4,7 +4,7 @@
 > 本文件记录**已完成功能**与剩余工作，作为版本控制内的进度凭据。
 > 迁移方案见 Python 仓库 `docs/Go 全量迁移方案.md`（决策于 2026-06-01）。
 >
-> **最后更新**：2026-06-13 · 对应提交 `200f329` 之后的 hook 收尾轮
+> **最后更新**：2026-06-14 · embed 角色回退接线 + REPL 单 exe 自包含打包验证
 
 ## 背景与铁律
 
@@ -26,7 +26,7 @@
 | P4 | 并发 managers：background + teammate（goroutine 替线程） | ✅ |
 | 阶段E | hook 机制（11 事件接 6 处）+ read_image + background_ssh_exec | ✅ |
 | P5 | 桌面壳（Wails / HTTP-SSE） | ❌ 后续 |
-| P6 | 打包（go:embed roles + 单 exe） | ⏳ embed 资源(`assets.go`)已埋，回退接线待做 |
+| P6 | 打包（go:embed roles + 单 exe） | ✅ REPL 单 exe 自包含（embed 回退已接线并端到端验证）；桌面壳打包待 P5 |
 
 ## 已完成功能（逐子系统）
 
@@ -83,6 +83,7 @@
 - `yaml.v3` 解析 `roles/<name>/role.yml` → `Profile`；指针 bool 区分「未设置」与「显式 false」。
 - `ToolsProfile()` 产出 `tools.RoleProfile` 注入 Dispatcher；`RenderSystemPrompt` 用 `ReplaceAll` 替占位（避免裸 `{}` 被误当占位）。
 - MVP 唯一角色 `coding`（git/ssh/subagent/teammate 全开）。
+- **磁盘 / embed 双路径统一**（2026-06-14）：`LoadRegistry(dir)` 经 `os.DirFS` 与 `LoadRegistryFS(fs.FS)` 共用 `loadRegistryFS` 核心；后者供单 exe 从 `//go:embed all:roles` 的 `RolesFS` 回退加载。`main.go` 按「磁盘 `WORKDIR/roles/` 存在用磁盘、否则回退 embed」接线（对齐 Python `role_registry._MEIPASS` 分支）。
 
 ### 8. 主循环 `internal/agent`（对标 `agents/main_agent.py` + `subagent.py`）
 - `MainAgent.AgentLoop`：**四道闸门逐字复刻**，顺序为 max_rounds → max_tool_calls → wall_clock → [preprocess] → token_budget → [LLM] → 空响应兜底 → stop≠tool_use 退出 → per_round → loop_detector → [执行] → progress_tracker → manual_compress；每 turn 重建 detector/tracker。
@@ -137,9 +138,10 @@
 ## 剩余工作
 
 1. **ssh 真机端到端验证**（单测仅覆盖黑名单 / 路径白名单 / host 注册；`background_ssh_exec` 已注册但真机未验）。
-2. **P6 embed 回退接线**：`assets.go` 已 `//go:embed all:roles` 埋入 `RolesFS`，但 `role.go` 尚无 `LoadRegistryFS`、main.go 仍只从磁盘 `roles/` 读——frozen 单 exe 的角色回退待接。
-3. **P5 桌面壳**（Wails，定 HTTP/SSE 前端零改架构，最大不确定性）。
-4. **P6 打包**（单 exe 自包含，依赖 #2 的 embed 回退）。
+2. **P5 桌面壳**（Wails，定 HTTP/SSE 前端零改架构，最大不确定性）。
+3. **桌面壳打包**（P5 完成后，把 `frontend/dist` 与角色一并 embed 进桌面 app 单 exe）。
+
+> **已完成**：~~P6 embed 回退接线~~（2026-06-14）——`role.go` 新增 `LoadRegistryFS(fs.FS)`，磁盘与 embed 两路径统一走 `loadRegistryFS`；`main.go` 按「磁盘 `WORKDIR/roles/` 存在用磁盘、否则回退 `atlas.RolesFS`」接线（对齐 Python `_MEIPASS`）。REPL 单 exe（18MB，`CGO_ENABLED=0`）在无 `roles/` 目录端到端验证通过：日志「磁盘无 roles/，已回退编译期内嵌角色」+ 成功加载 coding / 49 工具。新增 `fstest` 单测 + 根包 embed 端到端测试。
 
 ## 提交链
 

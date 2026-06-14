@@ -1,14 +1,17 @@
 // Package role 是角色子系统（对标 Python core/role_registry.py）：
 // 加载 roles/<name>/role.yml 构造 Profile，产出 tools.RoleProfile 注入 Dispatcher。
 //
-// 本轮（阶段 B）：运行时读 WORKDIR/roles/（开发模式，与 Python 一致——必须在仓库根执行）。
-// TODO(P6 打包)：//go:embed roles 作为 frozen 回退（方案 §4.9，消除 _MEIPASS 概念）。
+// 运行时优先读磁盘 WORKDIR/roles/（开发模式，改 role.yml 即时生效）；单 exe 无磁盘 roles/
+// 时由调用方（cmd/atlas-repl）回退到编译期 //go:embed 的 RolesFS，经 LoadRegistryFS 加载——
+// 对齐 Python role_registry.py 的 WORKDIR→_MEIPASS 回退（方案 §4.9，零 cgo 消除 _MEIPASS）。
 package role
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"sort"
 	"strings"
 
@@ -64,14 +67,28 @@ type Registry struct {
 	profiles map[string]*Profile
 }
 
-// LoadRegistry 扫描 rolesDir 下每个子目录的 role.yml。目录不存在时返回空 Registry
-// （允许在非 atlas 仓库 / 测试环境运行，对齐 Python 静默跳过）。
+// LoadRegistry 扫描磁盘 rolesDir 下每个子目录的 role.yml（开发模式）。目录不存在时返回
+// 空 Registry（允许在非 atlas 仓库 / 测试环境运行，对齐 Python 静默跳过）。底层经
+// os.DirFS 复用 loadRegistryFS，与 embed 回退路径共用同一套加载逻辑。
 func LoadRegistry(rolesDir string) (*Registry, error) {
+	return loadRegistryFS(os.DirFS(rolesDir))
+}
+
+// LoadRegistryFS 从任意 fs.FS（典型为 embed.FS 经 fs.Sub 取的 roles 子树）加载角色，供单
+// exe 无磁盘 roles/ 时回退（对标 Python _resource_root()/roles 的 _MEIPASS 分支）。
+func LoadRegistryFS(fsys fs.FS) (*Registry, error) {
+	return loadRegistryFS(fsys)
+}
+
+// loadRegistryFS 是磁盘与 embed 两条路径共享的加载核心：遍历 fsys 根下子目录，读各自的
+// role.yml → parseRole → 查重。fs.ReadDir 已按文件名排序（与 os.ReadDir / Python
+// sorted(iterdir()) 一致），保证加载顺序稳定。
+func loadRegistryFS(fsys fs.FS) (*Registry, error) {
 	reg := &Registry{profiles: map[string]*Profile{}}
-	entries, err := os.ReadDir(rolesDir)
+	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
-		if os.IsNotExist(err) {
-			return reg, nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return reg, nil // 目录不存在静默跳过
 		}
 		return nil, err
 	}
@@ -79,8 +96,8 @@ func LoadRegistry(rolesDir string) (*Registry, error) {
 		if !e.IsDir() {
 			continue
 		}
-		ymlPath := filepath.Join(rolesDir, e.Name(), "role.yml")
-		data, err := os.ReadFile(ymlPath)
+		ymlPath := path.Join(e.Name(), "role.yml")
+		data, err := fs.ReadFile(fsys, ymlPath)
 		if err != nil {
 			continue // 无 role.yml 跳过
 		}
