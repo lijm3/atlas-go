@@ -4,7 +4,7 @@
 > 本文件记录**已完成功能**与剩余工作，作为版本控制内的进度凭据。
 > 迁移方案见 Python 仓库 `docs/Go 全量迁移方案.md`（决策于 2026-06-01）。
 >
-> **最后更新**：2026-06-14 · embed 角色回退接线 + REPL 单 exe 自包含打包验证
+> **最后更新**：2026-06-16 · P5 桌面壳落地（go-webview2 + HTTP/SSE 后端 internal/server，前端零改自包含）
 
 ## 背景与铁律
 
@@ -25,8 +25,8 @@
 | P3 | 主循环 `agent`（四闸门）+ subagent + REPL | ✅ |
 | P4 | 并发 managers：background + teammate（goroutine 替线程） | ✅ |
 | 阶段E | hook 机制（11 事件接 6 处）+ read_image + background_ssh_exec | ✅ |
-| P5 | 桌面壳（Wails / HTTP-SSE） | ❌ 后续 |
-| P6 | 打包（go:embed roles + 单 exe） | ✅ REPL 单 exe 自包含（embed 回退已接线并端到端验证）；桌面壳打包待 P5 |
+| P5 | 桌面壳：go-webview2 原生窗口 + HTTP/SSE 后端 `internal/server`（前端零改、同源） | ✅ |
+| P6 | 打包（go:embed roles + frontend/dist + 单 exe） | ✅ REPL 与桌面壳均单 exe 自包含（embed 角色回退已端到端验证；桌面 exe 内嵌 `frontend/dist`，13MB、`CGO_ENABLED=0`、无外部运行时 DLL） |
 
 ## 已完成功能（逐子系统）
 
@@ -117,6 +117,23 @@
 - `FileToImageBlock`：`safe_path` 限工作区内 → MIN(100B)/MAX(5MB) 边界 → base64 → Anthropic image block `{type:image,source:{type:base64,media_type,data}}`；白名单 png/jpeg/webp/gif。
 - `read_image` 工具把 image block 放进 `ToolResult.Metadata["sidecar_blocks"]`，由 main_agent/subagent 在 tool_result 同级追加（对齐 Python `_execute_tools`）；Explore/general 子 Agent 均放行（对齐 Python subagent）。
 
+### 13. 桌面壳后端 `internal/server`（对标 Python `atlas/api/`）
+- **同源 HTTP/SSE 后端**，复用 P0-E 全部已实现的 managers/store/dispatcher/主循环，套一层与 Python `atlas/api/` 路由逐一对齐的 API + SSE：`GET /health`、`GET /roles`、`POST /chat/session`、`GET /chat/sessions`、`PATCH /chat/session/{sid}/llm`、`POST /chat?session=`、`GET /events?session=`、`GET|POST /tasks`、`PATCH|DELETE /tasks/{tid}`、`GET /roles/{name}/templates`、`/assets/*` 静态 + SPA 回退 `GET /`。
+- `Runtime`（对标 `AtlasRuntime`）：store/dispatcher/managers/hook/角色进程内共享；`NewRuntime` 装配顺序与 `cmd/atlas-repl` 一致。每会话各构 `MainAgent`（独立 history），复用共享依赖。
+- `ChatSession` + `SessionRegistry`（对标 `session.py`）：12 位 hex 会话 id、`busy` 锁挡同会话并发提交（409）、懒构造 agent、`Overrides` 与 `MainAgent.SessionOverrides` 共享 map 引用（PATCH llm 下一轮即生效）、2048 buffered channel 做 SSE 队列（满则非阻塞丢弃）。
+- **6 个 SSE 事件**逐字段对齐前端 `App.svelte`：`user_message`/`assistant_token`(流式 text_delta)/`tool_call`(执行前)/`tool_result`(执行后,含 status/output[:4000]/duration_ms)/`agent_done`(finally 统一收尾)/`agent_error`。事件发射接在 `MainAgent`（`EventEmitter` 回调 + `agent_done` defer）与 `chat.go`（user_message/panic→agent_error）。
+- **per-会话 model + workspace 覆盖**（对齐 Python §8.6.5）：`model` 经 `llmOpts` 注入下一轮 `CallAPI`；`workspace` 经 `MainAgent.effectiveSystemPrompt`/`Runtime.RenderSysPromptFor` 用该目录重渲染 system prompt（对齐 `_effective_system_prompt`），PATCH 时校验 `is_dir`→否则 400、存绝对路径。
+- `writeJSON`/`writeSSE` 均 `SetEscapeHTML(false)`，保留中文原文（对齐 `ensure_ascii=False`）。
+- **有意 MVP 偏离**：workspace 仅注入 system prompt 的 workdir 行、工具实际执行 cwd 仍走 `WORKDIR`（与 Python MVP 一致）；前端 PyWebView 菜单事件 `atlas:about`/`atlas:reveal-workdir` 在 webview2 下不触发（无原生菜单，待 Phase B）。
+- **端到端测试 `server_test.go`**（httptest）：/health、/roles 含内嵌 coding、**内嵌 frontend/dist 实测 serve**（index.html + assets/*.js + SPA 回退）、会话生命周期（建/列/坏角色 400）、PATCH llm（model 设清 + workspace 400/绝对路径 + 未知会话 404）、tasks CRUD、templates、SSE（未知 404 + hello 事件）、workspace 重渲染器。
+
+### 14. 桌面壳入口 `cmd/atlas-desktop`（对标 Python `atlas/desktop.py`，`//go:build windows`）
+- **同进程双角色**：后台 goroutine 跑 `http.ListenAndServe(127.0.0.1:<随机端口>)`，主线程 `runtime.LockOSThread` + go-webview2（**纯 Go、零 cgo**）起原生窗口 Navigate 到 `http://127.0.0.1:<port>/`。
+- `pickFreePort`（OS 分配回环空闲端口，防外部可达）→ `waitBackendReady` 轮询 `/health`（`Transport{Proxy:nil}` 绕过 `HTTP_PROXY`，防 Clash/V2Ray 把回环请求送进代理）→ 起窗。
+- `windowsgui`（`-H=windowsgui`）无 console，`log` 同写 stderr + `WORKDIR/atlas.log` 便于排查。
+- Go 全程 `CGO_ENABLED=0` 后，Python `desktop.py` 的 OpenSSL DLL 劫持自检 / faulthandler native 崩溃捕获 / `_MEIPASS` 资源回退 / 防闪退 `input()` **整套删除**——单 exe 无外部运行时 DLL、native 不自杀。
+- **外部前置依赖**：Microsoft Edge WebView2 Runtime（Win10+/11 通常自带）；缺失时 `NewWithOptions` 返回 nil，已 `log.Fatal` 给出提示。
+
 ## 外部依赖（全纯 Go，零 cgo 保持）
 
 | 依赖 | 用途 |
@@ -126,11 +143,12 @@
 | `gopkg.in/yaml.v3` | 解析 role.yml |
 | `golang.org/x/crypto` | ssh 客户端 |
 | `github.com/pkg/sftp` | ssh 文件传输 |
+| `github.com/jchv/go-webview2` | 桌面壳原生窗口（纯 Go 调用 WebView2 COM，零 cgo） |
 
 ## 测试与验证状态
 
-- `CGO_ENABLED=0 go test ./...`：**12 个内部包全绿**（loopctl/llm/tools/config/store/compress/role/agent/managers/hook 等）。
-- 单测覆盖：四闸门触发轮次、pyjson 字节级、SSE 解析、store CRUD + 依赖解锁、白名单、自动认领、压缩三函数、hook 全协议（env/exit 码/阻断/结构化 stdout/信任门/超时）、guardMetric 分类、background_ssh_exec 注册、subagent read_image 放行等。
+- `CGO_ENABLED=0 go test ./...`：**13 个内部包全绿**（loopctl/llm/tools/config/store/compress/role/agent/managers/hook/**server** 等）。
+- 单测覆盖：四闸门触发轮次、pyjson 字节级、SSE 解析、store CRUD + 依赖解锁、白名单、自动认领、压缩三函数、hook 全协议（env/exit 码/阻断/结构化 stdout/信任门/超时）、guardMetric 分类、background_ssh_exec 注册、subagent read_image 放行、**桌面壳后端全路由契约 + 内嵌前端实测 serve + SSE hello + workspace 重渲染**等。
 - 交叉验证：与运行中 Python 共用 `.gena.db`（store 层字节兼容）。
 - 真实冒烟：atlas-repl + claude-haiku 端到端对话 + bash 工具调用 + 持久化；REPL SessionStart 钩子端到端触发（marker `SessionStart-lead`）。
 - 零 cgo 复验：`atlas-repl.exe` 单 exe，无外部运行时 DLL。
@@ -138,9 +156,11 @@
 ## 剩余工作
 
 1. **ssh 真机端到端验证**（单测仅覆盖黑名单 / 路径白名单 / host 注册；`background_ssh_exec` 已注册但真机未验）。
-2. **P5 桌面壳**（Wails，定 HTTP/SSE 前端零改架构，最大不确定性）。
-3. **桌面壳打包**（P5 完成后，把 `frontend/dist` 与角色一并 embed 进桌面 app 单 exe）。
+2. **桌面壳开窗路径手验**（HTTP 后端层已被 httptest 全覆盖；但 webview2 实际开窗 + 加载前端 + 发消息跑通需在装有 WebView2 Runtime 的目标机交互验证——属固有交互式步骤）。
+3. **Phase B 增强**（非迁移阻塞）：workspace 真实切换工具 cwd、PyWebView 原生菜单等价物（about/reveal-workdir）、会话 history 持久化到 SQLite、`/llm/models` 动态模型表。
 
+> **已完成**：~~P5 桌面壳~~（2026-06-16）——`internal/server`（Runtime/SessionRegistry/ChatSession + 全路由 + 6 SSE 事件 + per-会话 model/workspace 覆盖）对齐 Python `atlas/api/`；`cmd/atlas-desktop` 用 go-webview2（零 cgo）起原生窗口指向同源 HTTP 后端。前端**零改**复用 Python 仓库 Svelte 构建产物（`frontend/dist` 随仓库提交作 `//go:embed` 输入）。`main_agent.go` 接入 `EventEmitter`（assistant_token/tool_call/tool_result/agent_done）+ `effectiveSystemPrompt`（workspace 覆盖重渲染）。`atlas-desktop.exe` 13MB、`CGO_ENABLED=0`、单 exe 自包含。新增 `server_test.go`（httptest 全路由契约 + 内嵌前端实测 serve）+ `effectiveSystemPrompt` 单测。
+>
 > **已完成**：~~P6 embed 回退接线~~（2026-06-14）——`role.go` 新增 `LoadRegistryFS(fs.FS)`，磁盘与 embed 两路径统一走 `loadRegistryFS`；`main.go` 按「磁盘 `WORKDIR/roles/` 存在用磁盘、否则回退 `atlas.RolesFS`」接线（对齐 Python `_MEIPASS`）。REPL 单 exe（18MB，`CGO_ENABLED=0`）在无 `roles/` 目录端到端验证通过：日志「磁盘无 roles/，已回退编译期内嵌角色」+ 成功加载 coding / 49 工具。新增 `fstest` 单测 + 根包 embed 端到端测试。
 
 ## 提交链

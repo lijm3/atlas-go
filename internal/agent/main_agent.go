@@ -41,6 +41,17 @@ type MainAgent struct {
 
 	loopDetector    *loopctl.LoopDetector
 	progressTracker *loopctl.ProgressTracker
+
+	// EventEmitter 是桌面壳用的事件回调（REPL 入口不设，为 nil → emit 即 no-op）。
+	// 签名 (event, data)，由 server 在每次 /chat 时绑定（投递到 ChatSession 的 SSE channel）。
+	EventEmitter func(event string, data map[string]interface{})
+	// SessionOverrides 是 per-会话覆盖（model/workspace），共享 ChatSession.overrides 的 map
+	// 引用——UI 改了下一轮 CallAPI 即生效（对齐 Python session_overrides）；REPL 为 nil。
+	SessionOverrides map[string]interface{}
+	// SystemPromptFor 在 SessionOverrides["workspace"] 非空时，用该 workspace 作 workdir
+	// 重渲染 system prompt（对齐 Python _effective_system_prompt）。桌面壳由 server 注入，
+	// REPL 为 nil → 始终用固定 systemPrompt。
+	SystemPromptFor func(workspace string) string
 }
 
 // NewMainAgent 装配主 Agent。bgDrainer 可传 nil（本轮无 background）。
@@ -51,6 +62,52 @@ func NewMainAgent(client llmCaller, dispatcher *tools.Dispatcher, systemPrompt s
 		client: client, dispatcher: dispatcher, systemPrompt: systemPrompt,
 		bus: bus, todoMgr: todoMgr, transcriptDir: transcriptDir, cfg: cfg, bgDrainer: bgDrainer,
 	}
+}
+
+// emit 转发事件到 EventEmitter（nil 即 no-op，内部 panic 吞掉，对齐 Python _emit）。
+func (a *MainAgent) emit(event string, data map[string]interface{}) {
+	if a.EventEmitter == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	a.EventEmitter(event, data)
+}
+
+// llmOpts 在 base 选项上注入 per-会话 model 覆盖 +（emitter 非 nil 时）assistant_token
+// 流式回调。base 由调用方决定是否带 tools（主循环带、forceConclusion 禁），本函数不动 tools。
+func (a *MainAgent) llmOpts(base *llm.CallOptions) *llm.CallOptions {
+	if a.SessionOverrides != nil {
+		if m, ok := a.SessionOverrides["model"].(string); ok && m != "" {
+			base.Model = m
+		}
+	}
+	if a.EventEmitter != nil {
+		base.TextDeltaCb = func(piece string) {
+			a.emit("assistant_token", map[string]interface{}{"text": piece})
+		}
+	}
+	return base
+}
+
+// effectiveSystemPrompt 返回本轮实际用的 system prompt：当会话设了 workspace 覆盖且
+// 注入了 SystemPromptFor 时，用该 workspace 重渲染（对齐 Python _effective_system_prompt）；
+// 否则用构造时固定的 systemPrompt。每轮 CallAPI 前调用，UI 改 workspace 下一轮即生效。
+func (a *MainAgent) effectiveSystemPrompt() string {
+	if a.SystemPromptFor != nil && a.SessionOverrides != nil {
+		if ws, ok := a.SessionOverrides["workspace"].(string); ok && ws != "" {
+			return a.SystemPromptFor(ws)
+		}
+	}
+	return a.systemPrompt
+}
+
+// truncateRunes 按 rune 截断（对齐 Python output[:4000]，按 rune 不切坏 UTF-8 多字节）。
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
 }
 
 // LoopGuardTail 生成所有角色共享的循环防护提示尾巴（对标 Python LOOP_GUARD_PROMPT_TAIL）。
@@ -79,6 +136,16 @@ func (a *MainAgent) AgentLoop(messages []map[string]interface{}) []map[string]in
 	a.loopDetector = loopctl.NewLoopDetector(a.cfg.LoopDetectionWindow, a.cfg.LoopDetectionThreshold)
 	a.progressTracker = loopctl.NewProgressTracker(a.cfg.ProgressWindow, a.cfg.ProgressSimilarityThreshold)
 
+	// agent_done 统一收尾（对齐 Python finally 的 _emit）：无论从哪个 return 退出都发一次，
+	// 让前端 finalize 流式气泡 + 取消 pending。stop_reason 仅审计（前端不读），正常退出时
+	// 更新为真实值，force/empty 路径保持 best-effort。
+	finalStop := "end_turn"
+	defer func() {
+		a.emit("agent_done", map[string]interface{}{
+			"stop_reason": finalStop, "rounds": rounds, "tool_calls": totalToolCalls,
+		})
+	}()
+
 	for {
 		rounds++
 		// 闸门 1：硬上限（轮次 / 工具总数）
@@ -101,10 +168,10 @@ func (a *MainAgent) AgentLoop(messages []map[string]interface{}) []map[string]in
 			return a.forceConclusion(messages, msg)
 		}
 
-		// LLM 调用
-		resp, err := a.client.CallAPI(messages, &llm.CallOptions{
-			System: a.systemPrompt, Tools: a.dispatcher.Schemas(), MaxTokens: 8000,
-		})
+		// LLM 调用（注入 per-会话 model + assistant_token 流式回调）
+		resp, err := a.client.CallAPI(messages, a.llmOpts(&llm.CallOptions{
+			System: a.effectiveSystemPrompt(), Tools: a.dispatcher.Schemas(), MaxTokens: 8000,
+		}))
 		if err != nil {
 			return a.forceConclusion(messages, fmt.Sprintf("LLM error: %v", err))
 		}
@@ -125,12 +192,16 @@ func (a *MainAgent) AgentLoop(messages []map[string]interface{}) []map[string]in
 				"role":    "assistant",
 				"content": []interface{}{map[string]interface{}{"type": "text", "text": "（模型返回了空响应，请重新提问或换种问法。）"}},
 			})
+			// 该兜底文本非流式产生，桌面前端的 assistant_token 累加器看不到它，补发一次；
+			// REPL 无 emitter → no-op，文本仍随 messages 返回，行为不变。
+			a.emit("assistant_token", map[string]interface{}{"text": "（模型返回了空响应，请重新提问或换种问法。）"})
 			return messages
 		}
 		emptyRetries = 0
 
 		// 不再调工具 → 退出
 		if resp.StopReason != "tool_use" {
+			finalStop = resp.StopReason
 			return messages
 		}
 
@@ -229,8 +300,13 @@ func (a *MainAgent) executeTools(resp *llm.Message, round int) (results []map[st
 			input = pre.UpdatedInput
 		}
 		if pre.Blocked {
+			blockedText := "Blocked by hook: " + pre.BlockReason
 			results = append(results, map[string]interface{}{
-				"type": "tool_result", "tool_use_id": block.ID, "content": "Blocked by hook: " + pre.BlockReason,
+				"type": "tool_result", "tool_use_id": block.ID, "content": blockedText,
+			})
+			// 阻断也要推 tool_result，否则前端 tool_call 卡在「执行中…」（对齐 Python）
+			a.emit("tool_result", map[string]interface{}{
+				"id": block.ID, "name": block.Name, "status": "BLOCKED", "output": blockedText, "duration_ms": 0,
 			})
 			callIndex++
 			continue
@@ -238,6 +314,11 @@ func (a *MainAgent) executeTools(resp *llm.Message, round int) (results []map[st
 		for _, msg := range pre.Messages {
 			results = append(results, map[string]interface{}{"type": "text", "text": msg})
 		}
+
+		// 工具调用事件：执行前推 tool_call（前端建一张「执行中」卡片）
+		a.emit("tool_call", map[string]interface{}{
+			"id": block.ID, "name": block.Name, "input": input, "round": round,
+		})
 
 		start := time.Now()
 		result := a.runToolResult(block.Name, input)
@@ -251,9 +332,17 @@ func (a *MainAgent) executeTools(resp *llm.Message, round int) (results []map[st
 			}
 		}
 
+		status := hook.ExtractToolStatus(result)
+		durationMs := time.Since(start).Milliseconds()
+		// 工具结果事件：执行后推 tool_result（前端把「执行中」卡片更新为状态/输出/耗时）
+		a.emit("tool_result", map[string]interface{}{
+			"id": block.ID, "name": block.Name, "status": status,
+			"output": truncateRunes(hook.StringifyToolOutput(content), 4000), "duration_ms": durationMs, "error": nil,
+		})
+
 		post := hook.FireHook(hook.PostToolUse, hook.HookContext{
 			AgentRole: "lead", CWD: a.cfg.WorkDir, ToolName: block.Name, ToolInput: input, Round: round, CallIndex: callIndex,
-			ToolOutputText: hook.StringifyToolOutput(content), ToolOutputStatus: hook.ExtractToolStatus(result), DurationMS: time.Since(start).Milliseconds(),
+			ToolOutputText: hook.StringifyToolOutput(content), ToolOutputStatus: status, DurationMS: durationMs,
 		})
 		for _, msg := range post.Messages {
 			results = append(results, map[string]interface{}{"type": "text", "text": msg})
@@ -301,8 +390,13 @@ func (a *MainAgent) forceConclusion(messages []map[string]interface{}, reason st
 			".\nProvide final concise answer with what was done, current status, and next action.\n</loop-guard>",
 	}
 	msgs := append(append([]map[string]interface{}{}, messages...), guard)
-	final, err := a.client.CallAPI(msgs, &llm.CallOptions{System: a.systemPrompt, MaxTokens: 1200})
+	final, err := a.client.CallAPI(msgs, a.llmOpts(&llm.CallOptions{System: a.effectiveSystemPrompt(), MaxTokens: 1200}))
 	if err != nil || final == nil {
+		// 最后一搏的 LLM 调用也失败 = 硬错误（多见于 token 缺失/网关不可达）。
+		// 桌面前端只靠 assistant_token 流式构气泡，这里没有任何流式输出 → 会空白。
+		// 发 agent_error 把根因推给前端（对齐 Python app.py 对 agent_loop 异常的兜底）；
+		// REPL 无 emitter → no-op，仍走下面的兜底文本（行为不变）。
+		a.emit("agent_error", map[string]interface{}{"error": reason})
 		return append(messages, map[string]interface{}{
 			"role":    "assistant",
 			"content": []interface{}{map[string]interface{}{"type": "text", "text": "（已触发循环防护：" + reason + "）"}},

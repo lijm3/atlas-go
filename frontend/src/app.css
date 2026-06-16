@@ -1,0 +1,35 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  @apply bg-white text-ink antialiased;
+  font-family: theme("fontFamily.sans");
+}
+
+/* 自定义滚动条 — 与浅色面板更搭 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-line rounded;
+}
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-ink-subtle;
+}
+
+/* "More Than Coding" 标题的紫色渐变 */
+.brand-gradient {
+  background: linear-gradient(135deg, #a78bfa 0%, #7c3aed 50%, #5b21b6 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}

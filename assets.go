@@ -11,3 +11,11 @@ import "embed"
 //
 //go:embed all:roles
 var RolesFS embed.FS
+
+// FrontendFS 内嵌前端构建产物 frontend/dist（index.html + assets/*.js/css + favicon）。
+// 用 fs.Sub(FrontendFS, "frontend/dist") 取以 dist 为根的子树交给 HTTP 静态 serve。
+// 复用 Python 仓库的 Svelte 构建产物、前端零改：同源访问下 api.ts 的 BASE="" 走相对路径，
+// webview 指向 http://127.0.0.1:<port>/ 后 fetch / EventSource 自然同源（方案 §P5）。
+//
+//go:embed all:frontend/dist
+var FrontendFS embed.FS

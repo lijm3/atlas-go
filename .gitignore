@@ -11,6 +11,9 @@
 *.out
 *.prof
 
+# ---- 桌面壳运行日志（cmd/atlas-desktop 在 WORKDIR 写 atlas.log）----
+atlas.log
+
 # ---- Go workspace（多模块本地开发用，不入库）----
 go.work
 go.work.sum

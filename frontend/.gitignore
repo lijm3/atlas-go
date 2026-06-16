@@ -1,0 +1,14 @@
+# 前端源自 Python 仓库 frontend/（Svelte，前端零改）。
+# 与上游不同：本仓库 dist/ 必须随版本提交——它是 //go:embed all:frontend/dist 的构建输入，
+# 保证 CGO_ENABLED=0 go build 无需 node 工具链即可出自包含单 exe。故此处不忽略 dist/。
+
+# 依赖与日志
+node_modules
+*.log
+npm-debug.log*
+
+# 编辑器
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
